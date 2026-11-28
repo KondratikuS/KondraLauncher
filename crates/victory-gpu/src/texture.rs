@@ -133,6 +133,20 @@ fn hot_textures() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
 }
 
+/// Whether linear textures of one level (movie planes, and screens like a
+/// phone's the title writes through another view the guard does not see)
+/// are hashed at every check, not only while hot: otherwise such a picture
+/// changed only on its texture's turn (every eighth frame) and showed new
+/// and old pictures in turns. Ported from amd 5d058ff0 (myokex/victory-amd
+/// vi-fx3 c3723f3e, `film`), where it is off by default; on here
+/// (`VICTORY_TEXTURE_FILM=0` turns it off). The R8 luma planes the decoder
+/// cycles already skip the hash (`Staging::movie_plane`); this covers the
+/// rest (chroma planes, other linear pictures).
+fn film_textures() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FILM").is_none_or(|v| v != "0"))
+}
+
 // SAFETY: the staging mapping is written only at submission, under
 // `last`'s lock; the title memory is only read.
 unsafe impl Send for Staging {}
@@ -732,6 +746,26 @@ pub(crate) struct Digest(u128);
 /// [`upload`] of the levels from `first` on, the ones a view shows: of a
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
+/// Whether `list` has recorded [`upload_from`]'s upload of `resource`
+/// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
+/// (Fox 082ebaf3, for `State::bring_bake_sources`.)
+pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
+    let first = if crate::resource::held_only() { first } else { 0 };
+    list.used(upload_key(resource, first))
+}
+
+/// The key [`upload_from`] asks `HostList::first_use` with.
+fn upload_key(resource: This, first: u32) -> usize {
+    1 << 63 | (resource as usize) << 4 | first as usize & 15
+}
+
+thread_local! {
+    /// Set by [`upload_from`] when it found or made the texture's staging
+    /// buffer (its upload is recorded or checked at submission): for a
+    /// caller that must know the upload happened.
+    pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
@@ -746,7 +780,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     }
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
-    if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
+    if !list.first_use(upload_key(resource, first)) {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
@@ -760,6 +794,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let Some(staging) = staging(resource, &copy, first) else {
         return;
     };
+    UPLOAD_STAGED.set(true);
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -893,7 +928,8 @@ fn record_upload(
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) {
+    // (Not one in the PC's memory: `crate::resource::in_card_heap`.)
+    if crate::pool::on() && !staging.uploaded.load(Relaxed) && crate::resource::in_card_heap(texture) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1315,7 +1351,10 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            // Linear pictures of one level: hashed at every check (see
+            // `film_textures`).
+            let film = film_textures() && self.layout.desc.swizzle.0 == 0 && self.layout.desc.mips == 1;
+            if !exact && unwritten && !turn && !hot && !film {
                 return 0;
             }
             blind = unwritten;
@@ -1382,7 +1421,12 @@ impl Staging {
             }
             return size;
         }
-        if through_copy() {
+        // (`VICTORY_SOFT_VIEWS`) A texture with pages in views the runtime
+        // keeps in its books alone has no memory to read in place there: its
+        // bytes come from the pages, through the copy ([`with_title`]).
+        // `_mapped` is held: no view becomes one of those before the read
+        // below is done.
+        if through_copy() || crate::watch::soft_any(self.memory as usize, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1733,7 +1777,12 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is
+            // there, as far as the title goes (its pages are committed).
+            if valid
+                || crate::watch::soft_any((page + i) * KERNEL_PAGE, 1)
+                || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte)
+            {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -1764,16 +1813,16 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries for the
-/// slots whose texture is away, which are asked again and again).
+/// one not there. A texture streaming in can also have only interior
+/// levels' pages present (dex 921d8d3b): with neither the first nor the
+/// last page committed the pages between are walked (one query for each
+/// run), unless the range is two pages at most.
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    if len == 0 {
-        return 0;
-    }
     let start = at as usize;
     let end = start.saturating_add(len);
+    if start == end {
+        return 0;
+    }
     // Streamed textures lie in views of physical pages, of which the runtime
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).
@@ -1784,10 +1833,15 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     {
         return there;
     }
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
+    let query = by_query();
+    let ends_missing = !committed(at, 1) && !committed((end - 1) as *const u8, 1);
+    // (`VICTORY_INTERIOR_MAPPED=0`: none, as before, without the walk.)
+    static INTERIOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let interior = *INTERIOR.get_or_init(|| std::env::var_os("VICTORY_INTERIOR_MAPPED").is_none_or(|v| v != "0"));
+    if ends_missing && (!interior || (end - 1) / 4096 - start / 4096 <= 1) {
         return 0;
     }
-    if !by_query() {
+    if !query && !ends_missing {
         static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
             // By page, without the walk: whole pages, cut to the range.
@@ -1814,6 +1868,29 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         }
         return there;
     }
+    mapped_regions(start, end, false)
+}
+
+/// Whether any byte of `[start, start + len)` is committed memory (the
+/// first run found ends the walk). (dex 921d8d3b)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn any_mapped(start: usize, len: usize) -> bool {
+    let end = start.saturating_add(len);
+    if start == end {
+        return false;
+    }
+    if committed(start as *const u8, 1) {
+        return true;
+    }
+    (end - 1) / 4096 > start / 4096 && mapped_regions(start, end, true) > 0
+}
+
+/// The committed, accessible bytes of `[start, end)` by the runs the host
+/// reports (one query a run).
+fn mapped_regions(start: usize, end: usize, first_only: bool) -> u64 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
     let (mut p, mut there) = (start, 0u64);
     while p < end {
         // SAFETY: plain data filled in by the query.
@@ -1824,8 +1901,11 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 {
             there += (next - p) as u64;
+            if first_only {
+                break;
+            }
         }
         p = next;
     }
@@ -1947,6 +2027,29 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// (dex 921d8d3b) A texture of which only interior pages are mapped is
+    /// not counted as absent.
+    #[test]
+    fn a_texture_with_only_interior_pages_counts_its_resident_bytes() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: this private reservation is ours throughout the test.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 5 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let middle = base.add(2 * BLOCK);
+            assert_eq!(VirtualAlloc(middle.cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), middle.cast());
+            assert_eq!(super::mapped_bytes(base, 5 * BLOCK), BLOCK as u64);
+            assert!(super::any_mapped(base as usize, 5 * BLOCK));
+            assert_eq!(super::mapped_bytes(base.add(BLOCK - 3), 2 * BLOCK + 9), BLOCK as u64);
+            assert_eq!(super::mapped_bytes(base, 2 * BLOCK), 0);
+            assert_ne!(VirtualFree(middle.cast(), BLOCK, MEM_DECOMMIT), 0);
+            assert_eq!(super::mapped_bytes(base, 5 * BLOCK), 0);
+            assert!(!super::any_mapped(base as usize, 5 * BLOCK));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

@@ -443,12 +443,41 @@ struct Asked {
     after: Vec<f64>,
     frames: u64,
     started: std::time::Instant,
+    /// `key,<frames>,<file>`: a recording begins at each press of F10 with
+    /// our window in front (up to 16), instead of at `after`.
+    key: bool,
 }
 
-/// `<from s>[+<from s>..],<frames>,<file>`, or a file alone.
+/// The key that begins a recording when [`Asked::key`].
+const KEY: u16 = windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F10;
+
+/// F10 went down since the last call, with one of our windows in front.
+fn key_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(KEY)) } < 0;
+    if DOWN.swap(down, Ordering::Relaxed) || !down {
+        return false;
+    }
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// `<from s>[+<from s>..],<frames>,<file>`, or a file alone. `from` may be
+/// `key`: then `after` is empty.
 fn parse(text: &str) -> (Option<(Vec<f64>, u64)>, &str) {
     let mut parts = text.splitn(3, ',');
     let three = (parts.next(), parts.next(), parts.next());
+    if let (Some(from), Some(frames), Some(file)) = three
+        && from.trim().eq_ignore_ascii_case("key")
+        && let Ok(frames) = frames.trim().parse::<u64>()
+    {
+        return (Some((Vec::new(), frames)), file);
+    }
     if let (Some(from), Some(frames), Some(file)) = three
         && let Ok(from) = from.split('+').map(|f| f.trim().parse::<f64>()).collect::<Result<Vec<f64>, _>>()
         && let Ok(frames) = frames.trim().parse::<u64>()
@@ -474,11 +503,16 @@ fn asked() -> Option<&'static Asked> {
                     number("VICTORY_TIMELINE_FRAMES").map_or(3, |n| n as u64),
                 )
             });
+            let key = after.is_empty();
+            if key {
+                tracing::info!("the timeline begins at each press of F10 (VICTORY_TIMELINE=key,..)");
+            }
             Some(Asked {
                 file: file.into(),
                 after,
                 frames: frames.clamp(1, 60),
                 started: std::time::Instant::now(),
+                key,
             })
         })
         .as_ref()
@@ -513,13 +547,32 @@ pub(crate) fn presented() {
         writing: false,
         before: None,
     });
+    // At each press of the key (`asked.key`): armed until its recording is
+    // written.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    let pressed = asked.key && key_pressed();
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
-        return;
+    let after = if asked.key {
+        if stage.made >= 16 {
+            return;
+        }
+        if pressed && !stage.writing && !ARMED.swap(true, Ordering::Relaxed) {
+            tracing::info!(recording = stage.made + 1, "F10: a timeline is asked for");
+        }
+        if stage.writing || !ARMED.load(Ordering::Relaxed) {
+            return;
+        }
+        // Files numbered by the press, `<file>.k<n>.json`.
+        -((stage.made + 1) as f64)
+    } else {
+        let Some(&after) = asked.after.get(stage.made) else {
+            return;
+        };
+        if stage.writing || asked.started.elapsed().as_secs_f64() < after {
+            return;
+        }
+        after
     };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
-        return;
-    }
     if !stage.ready {
         // The buffers, the card's lists and the threads' clocks take a
         // while: the recording begins two frames later.
@@ -547,12 +600,11 @@ pub(crate) fn presented() {
     stage.writing = true;
     let before = stage.before.take().unwrap_or_default();
     // Several recordings: a file each.
+    let ext = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
     let file = match asked.after.len() {
+        _ if asked.key => asked.file.with_extension(format!("k{:.0}.{ext}", -after)),
         1 => asked.file.clone(),
-        _ => {
-            let end = asked.file.extension().map_or("json".into(), |e| e.to_string_lossy().into_owned());
-            asked.file.with_extension(format!("{after:.0}.{end}"))
-        }
+        _ => asked.file.with_extension(format!("{after:.0}.{ext}")),
     };
     drop(stage);
     let write = move || {
@@ -565,6 +617,7 @@ pub(crate) fn presented() {
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
         stage.made += 1;
+        ARMED.store(false, Ordering::Relaxed);
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
         tracing::warn!("no thread to write the timeline");

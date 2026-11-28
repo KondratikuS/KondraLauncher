@@ -908,6 +908,9 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        // The kept list of static samplers takes the driver's first places,
+        // before any other root signature can (`pipeline::sampler_order`).
+        crate::pipeline::sampler_order::prime(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -1170,6 +1173,11 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// (Fox T) Depth planes used since the last draw or dispatch before the
+    /// pass that gives them their twin's contents ([`HostList::twin_use`]):
+    /// for the log, and with `VICTORY_PLANE_NOW=1` the pass recorded at once
+    /// ([`HostList::planes_now`]).
+    plane_late: Mutex<Vec<PlaneLate>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -1259,6 +1267,23 @@ struct TwinUse {
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
 }
+
+/// (Fox T) A depth plane used before its pass: the depth texture and its twin.
+pub(crate) type PlaneLate = (std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>);
+
+/// (Fox T, from the dlss fork) `VICTORY_PLANE_NOW=1` (default off): a depth
+/// plane whose twin a list wrote is given the twin's contents
+/// (`HostList::pass_plane`) before the draw or dispatch that next uses it,
+/// not when the list closes: such a use read the plane as it was (tiled
+/// lighting's class plane, tested depth-equal: about 0.84 uses a frame).
+pub(crate) fn plane_now() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_some_and(|v| v == "1"))
+}
+
+/// (Fox T) Depth planes used before their pass, and those given their twin
+/// at once (`VICTORY_PLANE_NOW`).
+pub(crate) static PLANE_LATE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The pass that draws the twin of a depth plane into the plane: one
 /// triangle over each mip of each slice, its pixel shader writing the
@@ -4097,6 +4122,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                plane_late: Mutex::default(),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -6323,6 +6349,7 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6355,6 +6382,12 @@ impl HostList {
     /// refreshed.
     pub(crate) fn changed_something(&self) {
         self.epoch.store(next_epoch(), Ordering::Relaxed);
+    }
+
+    /// (Fox T) How many deferred steps the list has queued
+    /// (`VICTORY_LIST_ALIAS_EXACT`'s count).
+    pub(crate) fn deferred_steps(&self) -> usize {
+        self.deferred().copies.len()
     }
 
     /// See [`HostList::changed_something`].
@@ -6496,8 +6529,13 @@ impl HostList {
         // the plane as it was; the pass runs when the list closes
         // (`twins_to_depth`). Counted.
         if copy && !colour && twin.plane.is_some() {
-            u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).push((depth.clone(), twin.clone()));
+            // (Fox T, `VICTORY_PLANE_NOW`) The pass is recorded before the
+            // draw that uses the plane (`crate::draw`), not when the list closes.
+            if !plane_now() {
+                u.late = true;
+            }
         }
         drop(twins);
         if copy {
@@ -6510,6 +6548,23 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// (Fox T) The depth planes used before their pass since the last call.
+    pub(crate) fn take_plane_late(&self) -> Vec<PlaneLate> {
+        let mut late = self.plane_late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() { Vec::new() } else { std::mem::take(&mut *late) }
+    }
+
+    /// (Fox T, `VICTORY_PLANE_NOW=1`) Records now the pass that draws each
+    /// plane's twin into the plane (`pass_plane`), which before ran when the
+    /// list closed: the caller sets the title's state on the list again
+    /// (`crate::draw::State::replay`) and binds anew before its draw.
+    pub(crate) fn planes_now(&self, late: &[PlaneLate]) {
+        for (depth, twin) in late {
+            self.pass_plane(depth, twin);
+        }
+        self.changed_something();
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`
@@ -6585,6 +6640,18 @@ impl HostList {
             // leave its own pipeline and target set.
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
+        }
+        // (`VICTORY_PLANE_NOW=1`) Planes left late with no draw or dispatch
+        // after them to take them: their pass now, as without the switch.
+        let left = self.take_plane_late();
+        if plane_now() {
+            for (depth, twin) in &left {
+                if written.iter().any(|(_, w, _)| std::sync::Arc::ptr_eq(w, twin)) {
+                    continue;
+                }
+                self.pass_plane(depth, twin);
+                self.settle(depth, SHADER_RESOURCE);
+            }
         }
     }
 
@@ -8257,6 +8324,11 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if len == 0 {
         return;
     }
+    if title_dst {
+        // (`VICTORY_SOFT_VIEWS`) As in [`write_mapped`].
+        crate::watch::soft_make_real(dst as usize, len, crate::watch::SOFT_BY_OUR_WRITE);
+        crate::watch::soft_would_write(dst as usize, len);
+    }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
     // the destination's region: in the title's big blocks that is
@@ -8316,11 +8388,32 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
+        // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is a
+        // placeholder to the host, which would have it read as zeros: read
+        // from its pages ([`read`]); the host is asked only about what lies
+        // before the next one.
+        let mut plain = remaining;
+        if crate::watch::soft_any(at as usize, remaining) {
+            const BLOCK: usize = 64 << 10;
+            let first = at as usize / BLOCK;
+            let next = crate::watch::soft_next(first, (at as usize).saturating_add(remaining).div_ceil(BLOCK));
+            if next == Some(first) {
+                let n = (BLOCK - at as usize % BLOCK).min(remaining);
+                if !read(at, to, n) {
+                    read_pieces(at, to, n);
+                }
+                offset += n;
+                continue;
+            }
+            if let Some(next) = next {
+                plain = (next * BLOCK - at as usize).min(remaining);
+            }
+        }
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
-            .saturating_sub(at as usize).min(remaining);
+            .saturating_sub(at as usize).min(plain);
         if size != size_of_val(&info) || n == 0 {
             read_pieces(at, to, remaining);
             break;
@@ -8422,6 +8515,33 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // (`VICTORY_SOFT_VIEWS`) Views the runtime keeps in its books alone
+    // are read from their pages and stay as they are; what lies between them
+    // as before.
+    if crate::watch::soft_any(src as usize, len) {
+        let mut done = 0;
+        while done < len {
+            let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
+            let Some((books, n)) = crate::watch::soft_read(at as usize, to, len - done) else {
+                return read_here(at, to, len - done);
+            };
+            if n == 0 || !books && !read_here(at, to, n) {
+                return false;
+            }
+            done += n;
+        }
+        return true;
+    }
+    let done = read_here(src, dst, len);
+    // (verify) What of it would have come from the books is compared with them.
+    if done {
+        crate::watch::soft_verify(src as usize, len);
+    }
+    done
+}
+
+/// [`read`] of memory none of which is in the runtime's books alone.
+fn read_here(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
@@ -8465,6 +8585,10 @@ fn direct_writes() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // (`VICTORY_SOFT_VIEWS`) Views in the runtime's books alone under the
+    // destination are made real first: the kernel's write does not fault.
+    crate::watch::soft_make_real(dst as usize, len, crate::watch::SOFT_BY_OUR_WRITE);
+    crate::watch::soft_would_write(dst as usize, len);
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {
@@ -8739,6 +8863,15 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        crate::draw::list_alias_line(frames);
+        {
+            let [late, now] = [0, 1].map(|i| PLANE_LATE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if late > 0.0 {
+                tracing::info!(
+                    "depth planes used before the pass that gives them their twin per frame: {late:.2}, given it before that use (VICTORY_PLANE_NOW=1) {now:.2}"
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
@@ -8848,6 +8981,8 @@ impl Meter {
                     crate::resource::SWEPT_US[2].load(Ordering::Relaxed) as f64 / 1e3
                 );
             }
+            // The gate on new texture blocks (`crate::pool::gate`).
+            crate::pool::log_blocks(host().and_then(|h| h.video_memory()));
             {
                 let mode = crate::watch::page_writes();
                 let [writes, bytes, guarded, plain] = [0, 1, 2, 3].map(|i| crate::watch::WRITTEN[i].load(Ordering::Relaxed));
@@ -8886,6 +9021,7 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -8893,7 +9029,8 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
+                 raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),

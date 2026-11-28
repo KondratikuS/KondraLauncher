@@ -47,7 +47,36 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || keyed(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// `VICTORY_CAPTURE_KEY=1`: each press of F11 (with our window in front)
+/// lists the next six whole frames, as `VICTORY_CAPTURE_FRAMES` would.
+fn keyed(n: u64) -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F11};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_KEY").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F11)) } < 0;
+    if !DOWN.swap(down, Relaxed) && down {
+        let mut process = 0;
+        // SAFETY: plain queries; room for the answer.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+        if process == std::process::id() {
+            let frame = crate::queue::presented() + 2;
+            FRAME.store(frame, Relaxed);
+            tracing::info!(frame, "F11: this frame is captured (VICTORY_CAPTURE_KEY)");
+        }
+    }
+    // Six frames in a row from the press: what shows for a frame or two.
+    let first = FRAME.load(Relaxed);
+    n >= first && n < first.saturating_add(6)
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to

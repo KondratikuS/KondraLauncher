@@ -592,6 +592,11 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Its static samplers have their places in the driver's table first
+        // (`sampler_order`): the same in every run. The tag says whether
+        // those places are this run's prime's (library use: see
+        // `library::with_static_samplers`).
+        let sampler_tag = super::sampler_order::before(&host.device, &samplers);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -599,6 +604,10 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Whether it goes through the library, given its static samplers
+        // (`library::with_static_samplers`: `VICTORY_SAMPLERS_MADE`,
+        // `VICTORY_LIBRARY_STATIC_SAMPLERS`).
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty(), sampler_tag);
         let code = |i: usize| {
             stages.get(i).and_then(|(s, _)| s.translated()).map_or(
                 D3D12_SHADER_BYTECODE::default(),

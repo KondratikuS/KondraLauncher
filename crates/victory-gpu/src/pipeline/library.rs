@@ -255,6 +255,96 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// How the pipeline this thread makes goes through the library, given
+    /// its static samplers ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::RefCell<Samplers> = const { std::cell::RefCell::new(Samplers::Library) };
+}
+
+/// What [`pipeline`] does with the pipeline this thread makes.
+#[derive(Clone)]
+enum Samplers {
+    /// Loaded from and stored in the library under its name (no static
+    /// samplers, or the unsafe `VICTORY_SAMPLER_ORDER=0` +
+    /// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`).
+    Library,
+    /// Made, never loaded or stored.
+    Made,
+    /// Loaded and stored under its name with this tag mixed in
+    /// (`sampler_order::before`).
+    Tagged(String),
+}
+
+/// The pipelines this thread makes while the guard lives have static
+/// samplers (`samplers`); `tag` is `sampler_order::before`'s for them.
+///
+/// Why they are special (foxhound 7fa0e95, measured on a 4070 SUPER; our
+/// own case on the RTX 4080 the same): the NVIDIA driver keeps static
+/// samplers in a table of its own and compiles their places in it into the
+/// pipeline. One loaded from a library stored by another process keeps that
+/// process's places: where that process made its static samplers in another
+/// order, other samplers (point for linear...). The case seen: the
+/// colour-grading LUT read unfiltered, posterized light.
+///
+/// What is done (defaults as fx 9e907466, which keeps them out of the
+/// library by default even with the sampler order on and leaves them to the
+/// driver's own cache on disk; the kept order is what makes that cache
+/// answer, so they compile quickly from the second run on):
+/// - `VICTORY_SAMPLERS_MADE=1`: made every run, never through the library,
+///   whatever else is set (the safe fallback, verified in the game).
+/// - default (`VICTORY_LIBRARY_STATIC_SAMPLERS` unset): the same.
+/// - `VICTORY_LIBRARY_STATIC_SAMPLERS=1` with the sampler order on (the
+///   default): through the library, under a name with the tag mixed in,
+///   only when there is a tag, i.e. every sampler of the pipeline took its
+///   place in this run's prime at device creation; the others are made.
+///   Safe when nothing but our code makes static samplers on the device
+///   before `sampler_order::prime` (no injected layer or overlay doing so
+///   at device creation) and the driver gives places in creation order:
+///   then the same tag means the same places (see `sampler_order`). A list
+///   file lost or replaced only costs compiles (the tags change).
+/// - `VICTORY_LIBRARY_STATIC_SAMPLERS=1` with `VICTORY_SAMPLER_ORDER=0`:
+///   through the library as before the fix: unsafe (wrong samplers
+///   possible).
+pub(crate) fn with_static_samplers(samplers: bool, tag: Option<String>) -> StaticSamplers {
+    let way = if !samplers {
+        Samplers::Library
+    } else if samplers_made() || !static_samplers_kept() {
+        Samplers::Made
+    } else if !super::sampler_order::on() {
+        Samplers::Library
+    } else {
+        tag.map_or(Samplers::Made, Samplers::Tagged)
+    };
+    StaticSamplers(STATIC_SAMPLERS.replace(way))
+}
+
+/// See [`with_static_samplers`]; the setting before it comes back on drop.
+pub(crate) struct StaticSamplers(Samplers);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0.clone());
+    }
+}
+
+/// `VICTORY_SAMPLERS_MADE=1`: see [`with_static_samplers`].
+fn samplers_made() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SAMPLERS_MADE").is_some_and(|v| v == "1");
+        tracing::info!(
+            samplers_made = on,
+            library_static_samplers = static_samplers_kept(),
+            sampler_order = super::sampler_order::on(),
+            "pipelines with static samplers and the library (VICTORY_SAMPLERS_MADE, VICTORY_LIBRARY_STATIC_SAMPLERS, VICTORY_SAMPLER_ORDER)"
+        );
+        on
+    })
+}
+
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: see [`with_static_samplers`].
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1"))
 }
 
 /// Names the pipeline this thread makes next.
@@ -519,8 +609,19 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let way = STATIC_SAMPLERS.with(|w| w.borrow().clone());
+    // A tagged pipeline's name: its places in the driver's sampler table
+    // are part of what it is (`sampler_order`).
+    let tagged;
+    let name = match &way {
+        Samplers::Tagged(tag) => {
+            tagged = format!("{name}-s{tag}");
+            tagged.as_str()
+        }
+        _ => name,
+    };
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let Some(library) = library().filter(|_| !matches!(way, Samplers::Made)) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -644,6 +745,8 @@ pub(crate) fn save(now: bool) {
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
+            slow_this_run = SLOW_NOW.load(Ordering::Relaxed),
+            new_static_samplers = super::sampler_order::NEW.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
@@ -704,6 +807,9 @@ const SLOW_FILE: &str = "slow-pipelines.txt";
 /// A pipeline that takes this long is one ([`slow`]).
 pub(crate) const SLOW_MS: u64 = 1000;
 static SLOW: Mutex<Option<std::collections::HashMap<String, u64>>> = Mutex::new(None);
+/// Title pipelines that took [`SLOW_MS`] or longer to make in this run (with
+/// the driver's cache answering, a handful: `sampler_order`).
+pub(crate) static SLOW_NOW: AtomicU64 = AtomicU64::new(0);
 
 fn slow_ones() -> std::sync::MutexGuard<'static, Option<std::collections::HashMap<String, u64>>> {
     let mut slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -731,6 +837,7 @@ pub(crate) fn note_time(key: &str, ms: u64) {
     if ms < SLOW_MS {
         return;
     }
+    SLOW_NOW.fetch_add(1, Ordering::Relaxed);
     let mut slow = slow_ones();
     let known = slow.get_or_insert_default().entry(key.to_owned()).or_insert(0);
     if ms > *known {

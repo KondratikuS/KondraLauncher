@@ -1209,7 +1209,11 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            if focused() {
+            // `VICTORY_NO_KEYBOARD=1`: the title gets no keyboard (play on a
+            // pad; screenshot keys and the like do not reach the title).
+            static NO_KEYBOARD: LazyLock<bool> =
+                LazyLock::new(|| std::env::var("VICTORY_NO_KEYBOARD").is_ok_and(|v| v == "1"));
+            if focused() && !*NO_KEYBOARD {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
