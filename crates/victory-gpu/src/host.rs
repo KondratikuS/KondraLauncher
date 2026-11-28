@@ -1228,8 +1228,10 @@ pub(crate) struct HostList {
     /// ([`HostList::planes_now`]).
     plane_late: Mutex<Vec<PlaneLate>>,
     /// The list that runs those transitions just before this one, made
-    /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    /// when the list first has such transitions ([`lazy_prelude`]); with
+    /// [`prelude_pool`] taken from [`PRELUDES`] then and given back when the
+    /// list is reset.
+    prelude: Mutex<Option<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1270,6 +1272,31 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Preludes no list holds ([`prelude_pool`]).
+static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
+
+/// The most preludes [`PRELUDES`] keeps; past it a prelude given back goes.
+const PRELUDES_KEPT: usize = 256;
+
+/// Whether a host list's prelude comes from a shared pool ([`PRELUDES`])
+/// when a submission of the list first needs one, and goes back to it when
+/// the list is reset, every submission of it having run
+/// (`VICTORY_PRELUDE_POOL=1`; off by default: each list keeps its own from
+/// its first need until it goes). From fox2 3d52ac8a (on there): each list
+/// kept one, 1,140 alive in a 25-minute run beside 1,526 lists, a pair of
+/// an allocator and a list costing the driver about 2.9 MB of the PC's
+/// memory (about 2.5 GB in all); pooled, about 190. Not tried in the game
+/// here yet.
+fn prelude_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_some_and(|v| v == "1"))
+}
+
+/// Preludes given back to [`PRELUDES`] and those taken from it
+/// ([`prelude_pool`]), since the start.
+pub(crate) static PRELUDES_POOLED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -4177,9 +4204,9 @@ impl Host {
                 &allocator,
                 None,
             )?;
-            let prelude = OnceLock::new();
+            let prelude = Mutex::new(None);
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                *prelude.lock().unwrap_or_else(|e| e.into_inner()) = self.make_prelude();
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -5597,6 +5624,9 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
         submitting(1, runs.len());
+        // With `VICTORY_HEAP_SYNC_FIRST=1`: the heaps' records begun now,
+        // beside the planning of steps done on the card and the look at flights.
+        let first_heaps = (late && crate::descriptor::heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
@@ -5610,11 +5640,13 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        let mut waited_for_flights = false;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
+            waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -5628,8 +5660,23 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         ahead.part(13);
         // Descriptors the title copied into placed heaps directly, before
-        // command lists that index those slots are submitted.
-        let heaps_synced = crate::descriptor::begin_sync_heaps();
+        // command lists that index those slots are submitted. (Begun first:
+        // again after a wait for flights, whose landings wrote title memory,
+        // as the round begun then did not see them; the first is not waited
+        // for.)
+        let heaps_synced = match first_heaps {
+            Some(first) if !waited_for_flights => {
+                crate::descriptor::HEAP_SYNC_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                first
+            }
+            first => {
+                if let Some(first) = first {
+                    crate::descriptor::HEAP_SYNC_FIRST[1].fetch_add(1, Ordering::Relaxed);
+                    crate::descriptor::not_waited(first);
+                }
+                crate::descriptor::begin_sync_heaps()
+            }
+        };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -6480,6 +6527,17 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        // Nor runs its prelude: with `VICTORY_PRELUDE_POOL=1` the next
+        // submission of any list to need one takes it.
+        if prelude_pool()
+            && let Some(prelude) = self.prelude.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() < PRELUDES_KEPT {
+                kept.push(prelude);
+                PRELUDES_POOLED[0].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -6879,11 +6937,15 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
-            .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
-            .as_ref()
-        else {
+        let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+        if held.is_none() {
+            let kept = if prelude_pool() { PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            if kept.is_some() {
+                PRELUDES_POOLED[1].fetch_add(1, Ordering::Relaxed);
+            }
+            *held = kept.or_else(|| host().and_then(|h| h.make_prelude()));
+        }
+        let Some((allocator, list)) = held.as_ref() else {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing (every submission is waited
@@ -9052,6 +9114,13 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if wc_left > 0.0 {
+                tracing::info!(
+                    "shader writes declared in write-combined title memory and left on the card, not copied back, per frame: \
+                     {wc_left:.1} MB (VICTORY_WC_NO_BACK=1)"
+                );
+            }
         }
         {
             let [own, asking, still, all] =
@@ -9071,6 +9140,15 @@ impl Meter {
                      {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there), \
                      {filled:.1} first fillings from the pages there (VICTORY_TEXTURE_FILL=0: left empty), {short:.1} of them \
                      with less than was mapped (looked at again)"
+                );
+            }
+            let [read, waited] =
+                [0, 1].map(|i| crate::texture::EXACT_UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if read + waited > 0.0 {
+                tracing::info!(
+                    "exact texture refreshes (uploads before a bake) that found title memory being remapped, per frame \
+                     (VICTORY_EXACT_NO_WAIT=1): {read:.1} read whole through the kernel without waiting, {waited:.1} waited \
+                     (a page was not there)"
                 );
             }
         }
@@ -9790,6 +9868,18 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        // (One made ahead, if it is of that size and one is in store:
+        // `crate::ahead`, `VICTORY_BUFFERS_AHEAD`.)
+        if size == crate::ahead::SIZE
+            && let Some(made) = crate::ahead::shared()
+        {
+            return Some(made);
+        }
+        self.shared_buffer_now(size)
+    }
+
+    /// [`Host::shared_buffer`], made now.
+    pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {

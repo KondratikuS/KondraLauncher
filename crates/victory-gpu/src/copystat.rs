@@ -919,6 +919,15 @@ fn log_memory() {
         mb(kept[6]),
         big_blocks(),
     );
+    let pooled = crate::host::PRELUDES_POOLED.each_ref().map(|p| p.load(Relaxed));
+    if pooled[0] + pooled[1] > 0 {
+        tracing::info!(
+            "memory, preludes from the shared pool (VICTORY_PRELUDE_POOL=1) since the start: {} given back at a reset, \
+             {} taken instead of made",
+            pooled[0],
+            pooled[1]
+        );
+    }
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.

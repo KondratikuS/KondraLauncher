@@ -202,6 +202,11 @@ fn virtual_alloc(
         let end = if base.is_null() { start + size } else { (base as usize).saturating_add(size) };
         on_alloc(start, end.max(start) - start);
     }
+    // Write-combined: memory the title's CPU writes and does not read
+    // (`VICTORY_WC_NO_BACK`; noted only with it on).
+    if !at.is_null() && asked & 0x400 != 0 {
+        victory_gpu::title_memory_write_combined(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }

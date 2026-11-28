@@ -126,6 +126,26 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// Only put the pipelines runs make while loading and those that
+        /// take a second or more into the host pipeline library (what
+        /// `preload` does last).
+        #[arg(long)]
+        library: bool,
+    },
+    /// Everything a run can have ready before it starts (kem): `shaders`,
+    /// then `warm`, then the pipelines runs make while loading and the slow
+    /// ones into the host pipeline library, which a run loads in
+    /// milliseconds instead of compiling them. Goes on where it was stopped.
+    #[cfg(windows)]
+    Preload {
+        /// The title's folder (as `shaders` takes it).
+        paths: Vec<PathBuf>,
+        /// Threads and processes at once (defaults as `shaders` and `warm`).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Warm only the pipelines earlier runs drew with (as `warm --used`).
+        #[arg(long)]
+        used: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -215,7 +235,15 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, library: true, these: None, .. } => warm::into_library(jobs),
+        #[cfg(windows)]
+        Command::Warm { jobs, limit, again, used, these, .. } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::Preload { paths, jobs, used } => {
+            translate::precompile(paths, jobs)?;
+            warm::run(jobs, None, false, used, None)?;
+            warm::into_library(jobs)
+        }
         Command::Run {
             exe,
             unimplemented,

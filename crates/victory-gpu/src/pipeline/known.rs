@@ -224,7 +224,31 @@ pub fn stack_bytes() -> usize {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+pub fn make(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, bool)>)) {
+    make_as(dir, which, false, each);
+}
+
+/// The translations and the host pipeline library of a run are beside the
+/// cache folder `shaders`: what [`into_library`] makes from now on goes into
+/// that library, which the runs load at their start (kem `victory preload`).
+pub fn use_library(shaders: PathBuf) {
+    super::library::use_pipeline_cache(shaders.with_file_name("pipelines"));
+    crate::shader_cache::use_shader_cache(shaders);
+}
+
+/// As [`make`], in a process that called [`use_library`]: each host pipeline
+/// is stored in the library (or found there). A build that panics is one
+/// with no host pipeline, and the others go on.
+pub fn into_library(dir: &Path, which: &[usize], each: impl FnMut(usize, Option<(f64, bool)>)) {
+    make_as(dir, which, true, each);
+}
+
+/// Writes the library [`use_library`] filled.
+pub fn keep_library() {
+    super::library::save(true);
+}
+
+fn make_as(dir: &Path, which: &[usize], caught: bool, mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
@@ -246,9 +270,13 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let parsed = parse(entry, &mut read);
+        let build = || parsed.and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref())).is_some();
+        let made = if caught {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)).unwrap_or(false)
+        } else {
+            build()
+        };
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
 }
