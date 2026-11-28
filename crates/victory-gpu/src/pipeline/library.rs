@@ -537,10 +537,15 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
+            if let Some(dir) = DIR.get() {
+                clear_stale_tmps(dir);
+            }
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
+            } else {
+                save_every_s();
             }
             library
         })
@@ -670,14 +675,86 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// When [`save`] last wrote (or looked at writing) the library.
+static LAST_SAVE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// `VICTORY_LIBRARY_SAVE_S=<n>` (default 0: off, as before): a thread of its
+/// own saves the library once pipelines wait to be written and the last save
+/// is `n` seconds old. Otherwise a save comes only from a pipeline worker
+/// after a make (at most every 20 s) and at a clean exit, and pipelines made
+/// in the last seconds before a run is ended or crashes were never written
+/// (yaekai 411a7452, run-49: 18 made after the last save, 3.7 s of waits in
+/// one frame of the next run).
+fn save_every_s() {
+    let secs = save_s(std::env::var("VICTORY_LIBRARY_SAVE_S").ok().and_then(|v| v.trim().parse().ok()));
+    tracing::info!(
+        secs,
+        "host pipeline library: written {} (VICTORY_LIBRARY_SAVE_S)",
+        if secs == 0 {
+            "by the workers at most every 20 s and at exit, as before"
+        } else {
+            "also by a thread of its own once pipelines wait to be written and the last save is that old"
+        }
+    );
+    if secs == 0 {
+        return;
+    }
+    let every = std::time::Duration::from_secs(secs);
+    let work = move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let Some(library) = library() else { return };
+            let waiting = library.added.load(Ordering::Relaxed) > 0 || USED_CHANGED.load(Ordering::Relaxed);
+            let due = LAST_SAVE.lock().unwrap_or_else(|e| e.into_inner()).is_none_or(|t| t.elapsed() >= every);
+            if waiting && due {
+                save(true);
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("victory-library-save".into()).spawn(work) {
+        tracing::warn!(error = %e, "no host pipeline library save thread");
+    }
+}
+
+/// The seconds between the save thread's saves; 0 (none) by default.
+fn save_s(asked: Option<u64>) -> u64 {
+    asked.map_or(0, |s| if s == 0 { 0 } else { s.max(5) })
+}
+
+/// Removes the temporary files of saves that never finished (a process that
+/// ended inside one): each may be a whole library, gigabytes. One younger
+/// than an hour may be another process's save in progress, and stays.
+fn clear_stale_tmps(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let hour = std::time::Duration::from_secs(3600);
+    let mut removed = 0u32;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // `host-pipelines.tmp` is the shared name saves used before.
+        if !(name.contains(".tmp-") || name == "host-pipelines.tmp") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= hour));
+        if old && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "host pipeline library: temporary files of unfinished saves removed");
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = LAST_SAVE.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
             return;
         }
@@ -687,7 +764,11 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    // A name of this save alone: `victory warm`'s processes, `victory shaders`
+    // and the title save into the same folder, and a worker's save and the
+    // one at exit can overlap; a shared `host-pipelines.tmp` let one truncate
+    // or rename away another's (tnv 3e8a472c).
+    let tmp = unique_tmp(&dir.join(LIBRARY_FILE));
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -720,6 +801,9 @@ pub(crate) fn save(now: bool) {
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
+    if bytes > 0 && library_written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
@@ -782,18 +866,23 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
     std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
 }
 
+/// A temporary file beside `path` that no other save, of this process or
+/// another, writes: `<name>.tmp-<pid>-<n>`.
+fn unique_tmp(path: &std::path::Path) -> std::path::PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{n}", std::process::id()));
+    path.with_file_name(name)
+}
+
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp-{}-{n}", std::process::id()));
-    let tmp = path.with_file_name(name);
+    let tmp = unique_tmp(path);
     let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1014,6 +1103,38 @@ mod tests {
             pattern(page * 4096, &mut expected);
             assert!(bytes == &expected[..], "page {page} of the replaced library no longer reads as the old file");
         }
+    }
+
+    /// Two saves never share a staging file (tnv 3e8a472c), and the name
+    /// tells the process.
+    #[test]
+    fn saves_stage_in_files_of_their_own() {
+        let target = std::path::Path::new("x").join(LIBRARY_FILE);
+        let (a, b) = (unique_tmp(&target), unique_tmp(&target));
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("host-pipelines.bin.tmp-"), "{name}");
+        assert!(name.contains(&format!("-{}-", std::process::id())), "{name}");
+    }
+
+    #[test]
+    fn stale_tmps_go_and_others_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("host-pipelines.bin.tmp-1-0");
+        let kept = dir.path().join(LIBRARY_FILE);
+        std::fs::write(&fresh, b"in progress").unwrap();
+        std::fs::write(&kept, b"library").unwrap();
+        clear_stale_tmps(dir.path());
+        assert!(fresh.exists(), "a save younger than an hour may be running");
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn library_save_thread_is_off_unless_asked() {
+        assert_eq!(save_s(None), 0);
+        assert_eq!(save_s(Some(0)), 0);
+        assert_eq!(save_s(Some(1)), 5);
+        assert_eq!(save_s(Some(60)), 60);
     }
 
     #[test]

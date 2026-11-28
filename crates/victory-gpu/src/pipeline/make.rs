@@ -22,6 +22,7 @@
 //! 18e57db8 found the same).
 
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -138,11 +139,33 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
+        });
+    }
+
+    /// Makes this pipeline with `build`, once. A panic in `build` (a
+    /// translator gap, an unexpected shader form) is a pipeline refused: it
+    /// completes this queue entry and wakes its waiters, and the worker goes
+    /// on. Before, it unwound out of the worker, `made` stayed empty for ever
+    /// (every draw with it waited its budget in every frame) and the worker
+    /// was gone (tnv 4f5ae578, fx 46da5eec #1353).
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        self.made.get_or_init(|| match catch_unwind(AssertUnwindSafe(build)) {
+            Ok(pipeline) => pipeline,
+            Err(e) => {
+                let why = e
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| e.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                PANICKED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(shaders = ?self.shaders, why, "host pipeline build panicked: refused");
+                None
+            }
         });
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,6 +204,24 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+/// Pipeline builds that panicked (each refused), since the start.
+pub(crate) static PANICKED: AtomicU64 = AtomicU64::new(0);
+
+/// The stack of a thread that makes host pipelines: Rust's default 2 MB is
+/// too small for the driver's compiler (NVIDIA's overflowed it, and the
+/// pipeline came out refused with E_OUTOFMEMORY 0x8007000E: marv#966).
+/// `VICTORY_PIPELINE_STACK_MB` (default 16, 2 to 256; 2 = as before).
+pub(crate) fn stack_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        stack_mb(std::env::var("VICTORY_PIPELINE_STACK_MB").ok().and_then(|v| v.trim().parse().ok())) << 20
+    })
+}
+
+fn stack_mb(asked: Option<usize>) -> usize {
+    asked.map_or(16, |mb| mb.clamp(2, 256))
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -495,12 +536,14 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
+        let stack_mb = stack_bytes() >> 20;
+        tracing::info!(workers, stack_mb, "pipeline workers (VICTORY_PIPELINE_STACK_MB)");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                .stack_size(stack_bytes())
                 .spawn(move || {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
@@ -571,6 +614,35 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// A panic inside a build must not take the worker thread with it, nor
+    /// leave the queue entry open for ever (tnv 4f5ae578).
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let bad = Arc::new(Pending::new(Vec::new(), None));
+        let good = Arc::new(Pending::new(Vec::new(), None));
+        let failed = bad.clone();
+        let next = good.clone();
+        let worker = std::thread::spawn(move || {
+            failed.make_with(|| panic!("synthetic pipeline build panic"));
+            next.make_with(|| None);
+        });
+
+        worker.join().expect("the pipeline worker should survive");
+        assert!(matches!(bad.made.get(), Some(None)));
+        assert!(matches!(good.made.get(), Some(None)));
+
+        bad.make_with(|| panic!("the refused pipeline should stay complete"));
+        assert!(matches!(bad.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn worker_stack_is_large_and_follows_the_switch() {
+        assert_eq!(stack_mb(None), 16);
+        assert_eq!(stack_mb(Some(64)), 64);
+        assert_eq!(stack_mb(Some(0)), 2);
+        assert_eq!(stack_mb(Some(100_000)), 256);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the

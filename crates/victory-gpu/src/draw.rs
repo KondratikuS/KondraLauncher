@@ -361,7 +361,7 @@ fn view_texture(view: &View) -> Option<usize> {
 /// Whether `view` shows a texture read through an alias copy
 /// (`crate::resource::alias_of`).
 fn aliased_view(view: &View) -> bool {
-    view_texture(view).is_some_and(|r| crate::resource::alias_of(r as This).is_some())
+    view_texture(view).is_some_and(|r| crate::resource::is_aliased(r as This))
 }
 
 /// The texture an aliased view shows, for the log: size, format.
@@ -2710,7 +2710,7 @@ impl State {
             // A view placed in the memory of a texture the host writes, in
             // another format (`crate::resource::alias_of`): `readable`
             // copies that texture's texels into it on the host, no upload.
-            if crate::resource::alias_of(resource).is_some() {
+            if crate::resource::is_aliased(resource) {
                 readable(list, ResourceType::Srv, &view);
                 n[if shown { 2 } else { 5 }] += 1;
                 if !shown {
@@ -3754,6 +3754,13 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // The host takes 65,535 groups in a dimension (more is an invalid
+        // call). Spreading across z (fx 06702fe8) needs the program to take
+        // the spread words; until it does, the rest is cut, and said.
+        if x > 65_535 || y > 65_535 || z > 65_535 {
+            once!(x, y, z, pipeline = p.name, "a dispatch of more groups than the host takes in a dimension: cut to 65,535");
+        }
+        let [x, y, z] = [x, y, z].map(|n| n.min(65_535));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
@@ -3785,8 +3792,10 @@ impl State {
             let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
                 return None;
             };
-            let resource = match crate::descriptor::view(table + u64::from(offset) * 4)? {
-                View::Shader(r, _) | View::Unordered(r, ..) => r,
+            // Only a view of the kind the program declares (D3D12 error
+            // 646; tnv c05b44b3).
+            let resource = match (kind, crate::descriptor::view(table + u64::from(offset) * 4)?) {
+                (ResourceType::Srv, View::Shader(r, _)) | (ResourceType::Uav, View::Unordered(r, ..)) => r,
                 _ => return None,
             };
             let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
@@ -3803,19 +3812,30 @@ impl State {
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
         };
-        let image = entry(ResourceType::Uav, at);
-        let depth = match role {
-            Role::Resolve => entry(ResourceType::Srv, DEPTH),
-            Role::Radiance | Role::Air => image,
-        };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
-            once!(?role, "no stand-in for the indirect light: other tables");
+        let Some((of, image)) = entry(ResourceType::Uav, at) else {
+            once!(?role, "no stand-in for the indirect light: missing image UAV");
             return false;
+        };
+        // Only the resolve reads depth; the others bind none (it was the
+        // image's UAV handle in the SRV slot: D3D12 error 646).
+        let depth = match role {
+            Role::Resolve => {
+                let Some((seen, depth)) = entry(ResourceType::Srv, DEPTH) else {
+                    once!(?role, "no stand-in for the indirect light: missing depth SRV");
+                    return false;
+                };
+                if (seen.Width, seen.Height) != (of.Width, of.Height) {
+                    once!(?role, "no stand-in for the indirect light: depth dimensions differ");
+                    return false;
+                }
+                Some(depth)
+            }
+            Role::Radiance | Role::Air => None,
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format || volume != (role == Role::Air) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
@@ -5245,7 +5265,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

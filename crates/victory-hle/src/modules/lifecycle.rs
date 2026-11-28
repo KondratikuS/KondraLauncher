@@ -94,6 +94,8 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 }
 
 /// The window procedure a title window had before ours.
+/// `victory_gpu`'s `title_window` looks for this property by its name too,
+/// to know the title's window from the others of the process.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
 pub extern "system" fn CreateWindowExW(

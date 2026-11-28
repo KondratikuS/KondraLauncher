@@ -612,14 +612,63 @@ pub(crate) fn removal_context() -> String {
 /// host device removed.
 pub(crate) fn log_removal_context() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    if SAID.swap(true, Ordering::Relaxed) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
+    if trail_on() || dred_any() {
+        tracing::error!("when the host device went: {}", removal_context());
+    }
+    // The memory at this moment (fx b9011c92): the memory line is seconds
+    // old, and a card or a PC out of memory would not be in it.
+    tracing::error!("memory when the host device went: {}", removal_memory());
+    if let Some(host) = host() {
+        match host.video_memory_groups() {
+            Some(_) => host.log_video_memory("where the removal was found"),
+            None => tracing::error!("video memory where the removal was found: the adapter gives no numbers"),
+        }
+    }
     if dred_any() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
         tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
     }
+}
+
+/// The process's and the PC's memory at a removal, for
+/// [`log_removal_context`]: two plain questions to the system, no lock of
+/// ours.
+fn removal_memory() -> String {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain data the call fills in.
+    let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    c.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    // SAFETY: plain data the call fills in.
+    let mut p: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    p.cb = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: a sized structure.
+    unsafe { K32GetPerformanceInfo(&mut p, p.cb) };
+    // The system counts in pages.
+    let pages = |n: usize| (n as u64 * p.PageSize as u64) >> 20;
+    format!(
+        "the process: {} MB private (at most {} MB), {} MB of it in memory (at most {} MB); the PC: {} MB free of {} MB, \
+         {} MB committed of a limit of {} MB (at most {} MB), the kernel's own {} MB paged and {} MB not paged, {} handles",
+        c.PagefileUsage as u64 >> 20,
+        c.PeakPagefileUsage as u64 >> 20,
+        c.WorkingSetSize as u64 >> 20,
+        c.PeakWorkingSetSize as u64 >> 20,
+        pages(p.PhysicalAvailable),
+        pages(p.PhysicalTotal),
+        pages(p.CommitTotal),
+        pages(p.CommitLimit),
+        pages(p.CommitPeak),
+        pages(p.KernelPaged),
+        pages(p.KernelNonpaged),
+        p.HandleCount,
+    )
 }
 
 /// Time spent in submissions since the last frame-rate line, in
@@ -2298,6 +2347,9 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// The last card-written source copied into each aliased host texture
+    /// in this list ([`HostList::alias_source_changed`]).
+    texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -3281,6 +3333,48 @@ fn land() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn host_fence_completion_rejects_removed_device() {
+    assert!(!fence_reached(u64::MAX, 1));
+    assert!(!fence_reached(6, 7));
+    assert!(fence_reached(7, 7));
+    assert!(fence_reached(8, 7));
+}
+
+/// Whether a fence's completed value shows `target` run. `u64::MAX` is not
+/// a value the card reaches: it is what `GetCompletedValue` answers when the
+/// device is gone.
+fn fence_reached(completed: u64, target: u64) -> bool {
+    completed != u64::MAX && completed >= target
+}
+
+/// Waits for `target` on `fence` and ends the run with a report when that
+/// fails, instead of carrying on: a failed wait used to fall through to the
+/// landing step with nothing run (or the relay slept 1 ms and tried again),
+/// and a lost device (a completed value of `u64::MAX`) made every wait pass
+/// at once (fx#1366, from tnv e205498c).
+///
+/// # Safety
+///
+/// `event` is the calling thread's own, never closed while it waits.
+unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    // SAFETY: the caller's fence and event, alive for the whole wait.
+    if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
+        fail(format_args!("{context}: SetEventOnCompletion({target}) failed: {e}"));
+    }
+    // SAFETY: as above.
+    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    if status != windows::Win32::Foundation::WAIT_OBJECT_0 {
+        fail(format_args!("{context}: fence wait failed: {status:?}"));
+    }
+    // SAFETY: a plain query.
+    let completed = unsafe { fence.GetCompletedValue() };
+    if !fence_reached(completed, target) {
+        fail(format_args!("{context}: fence {completed} did not reach {target}"));
+    }
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -3320,14 +3414,10 @@ fn late_helper() {
         };
         // The card first, without the submission lock: the submitting
         // thread prepares and sends meanwhile.
+        #[cfg(feature = "diagnostics")]
+        let _card = crate::timeline::card_wait(Some(target));
         // SAFETY: our fence and event.
-        unsafe {
-            if host.fence.SetEventOnCompletion(target, event).is_ok() {
-                #[cfg(feature = "diagnostics")]
-                let _card = crate::timeline::card_wait(Some(target));
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
+        unsafe { wait_host_fence(&host.fence, target, event, "late helper") };
         {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
@@ -3458,6 +3548,12 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                // A removed device answers u64::MAX: every flight would
+                // "land" with nothing run.
+                if completed == u64::MAX {
+                    drop(line);
+                    fail(format_args!("relay: the host fence answers u64::MAX (device removed)"));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -3485,14 +3581,7 @@ fn relay_worker() {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -5702,9 +5791,11 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
-            lists.push(Some(check));
-        }
+        // A title list can leave a buffer promoted to COPY_DEST; buffers
+        // decay to COMMON only between ExecuteCommandLists calls, so the
+        // compare goes in a call of its own, before this submission's
+        // signal (D3D12 error 538; tnv d1fe0bd0).
+        let check = card.as_ref().and_then(|c| c.check.clone()).map(|list| [Some(list)]);
         #[cfg(feature = "diagnostics")]
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
@@ -5742,6 +5833,9 @@ impl Host {
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
+                }
+                if let Some(check) = &check {
+                    self.queue.ExecuteCommandLists(check);
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -5796,6 +5890,11 @@ impl Host {
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                if i + 1 == groups.len()
+                    && let Some(check) = &check
+                {
+                    self.queue.ExecuteCommandLists(check);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -5937,6 +6036,23 @@ impl Host {
         };
         let mut text = String::new();
         let mut fault_va = None;
+        // The runtime's own class of the removal, even without a fault
+        // address (fx f9fdf19a).
+        match dred.cast::<ID3D12DeviceRemovedExtendedData2>() {
+            Ok(dred2) => {
+                // SAFETY: a query on the live DRED interface.
+                let state = unsafe { dred2.GetDeviceState() };
+                let name = match state {
+                    D3D12_DRED_DEVICE_STATE_HUNG => "hung",
+                    D3D12_DRED_DEVICE_STATE_FAULT => "fault",
+                    D3D12_DRED_DEVICE_STATE_PAGEFAULT => "page fault",
+                    D3D12_DRED_DEVICE_STATE_UNKNOWN => "unknown",
+                    _ => "unrecognized",
+                };
+                text.push_str(&format!("; DRED device state {name} ({})", state.0));
+            }
+            Err(e) => text.push_str(&format!("; DRED device state unavailable ({:#010X})", e.code().0)),
+        }
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
@@ -7310,6 +7426,17 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// Whether `source` was not the last texture copied into the aliased
+    /// `view` in this list (and notes it as the last): an upload of the
+    /// view from title memory earlier in the list used up its first use,
+    /// and the copy from the card-written source is still owed (fx
+    /// 19a45d19, fork PR #1241).
+    pub(crate) fn alias_source_changed(&self, view: &ID3D12Resource, source: &ID3D12Resource) -> bool {
+        let view = view.as_raw() as usize;
+        let source = source.as_raw() as usize;
+        self.deferred().texture_aliases.insert(view, source) != Some(source)
     }
 
     /// Whether `key` was asked about ([`HostList::first_use`]) since the
@@ -8764,6 +8891,48 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
+/// When a failed swap-chain creation or resize may be tried again
+/// (upstream f0967745): a desktop can become presentable again, so it is
+/// tried on, at most once a second.
+static SWAP_RETRY: Mutex<SwapChainRetry> = Mutex::new(SwapChainRetry { next_attempt: None });
+
+struct SwapChainRetry {
+    next_attempt: Option<std::time::Instant>,
+}
+
+impl SwapChainRetry {
+    /// `operation`'s answer, or `None` while a failure is less than a
+    /// second old.
+    fn attempt<T, E>(&mut self, now: std::time::Instant, operation: impl FnOnce() -> Result<T, E>) -> Option<Result<T, E>> {
+        if self.next_attempt.is_some_and(|next| now < next) {
+            return None;
+        }
+        let result = operation();
+        self.next_attempt = result.is_err().then(|| now + std::time::Duration::from_secs(1));
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn swap_chain_failures_retry_once_per_second_and_success_clears_the_wait() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut retry = SwapChainRetry { next_attempt: None };
+    let mut attempts = 0;
+    // Two seconds at 60 Hz, with a failure on every eligible attempt.
+    for frame in 0..120 {
+        retry.attempt(start + Duration::from_millis(frame * 1000 / 60), || {
+            attempts += 1;
+            Err::<(), _>("desktop unavailable")
+        });
+    }
+    assert_eq!(attempts, 2);
+    let recovered = start + Duration::from_secs(2);
+    assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(42)), Some(Ok(42)));
+    assert_eq!(retry.attempt(recovered, || Ok::<_, ()>(43)), Some(Ok(43)));
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -9151,10 +9320,16 @@ impl Host {
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            // A failed creation is tried again at most once a second
+            // (upstream f0967745): not a DXGI call and a warning a frame.
+            let made = SWAP_RETRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .attempt(std::time::Instant::now(), || self.presenter(width, height, format))?;
+            *presenter = match made {
                 Ok(p) => Some(p),
                 Err(e) => {
-                    tracing::warn!(error = %e, "no swap chain");
+                    tracing::warn!(error = %e, width, height, format = format.0, "no swap chain (tried again in a second)");
                     return None;
                 }
             };
@@ -9174,11 +9349,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
-            };
+            let resized = SWAP_RETRY.lock().unwrap_or_else(|e| e.into_inner()).attempt(
+                std::time::Instant::now(),
+                // SAFETY: no back buffer is held; every submission was waited for.
+                || unsafe { p.swap_chain.ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0)) },
+            )?;
             match resized {
                 Ok(()) => {
                     if p.format != format {
@@ -9195,7 +9370,7 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+                    tracing::warn!(error = %e, width, height, format = format.0, "swap chain not resized (tried again in a second)");
                     return None;
                 }
             }
@@ -9393,7 +9568,15 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            // What Present answers, said once (fx b9011c92): a removal it is
+            // the first to report then looked as if the next call found it.
+            let shown = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if shown.is_err() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::error!("Present answered {:#010x} (said once): the first call to report it, frame {frame}", shown.0 as u32);
+                });
+            }
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -9457,8 +9640,12 @@ impl Host {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// A visible top-level window of this process: the one the title made (our
+/// window procedure hook marks it, `TITLE_PROC` in `victory_hle`'s
+/// lifecycle), else the first with a client area. Not simply the first
+/// visible one: started under a pseudoconsole (Windows Terminal) the process
+/// also owns a visible 0x0 `PseudoConsoleWindow`, and a swap chain made for
+/// it left the title's window white (tnv 3f054e46).
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -9468,16 +9655,27 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let found = &mut *(found.0 as *mut (Option<HWND>, Option<HWND>));
+                if !GetPropW(hwnd, w!("victory.wndproc")).0.is_null() {
+                    found.0 = Some(hwnd);
+                    return false.into();
+                }
+                let mut area = RECT::default();
+                if found.1.is_none() && GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top {
+                    found.1 = Some(hwnd);
+                }
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    // The hooked window, the first with a client area.
+    let mut found: (Option<HWND>, Option<HWND>) = (None, None);
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    if found.0.is_none() {
+        tracing::info!("no window of the title's among ours: presenting to the first with a client area, if any");
+    }
+    found.0.or(found.1)
 }
 
 /// `state` without the bits the host texture's flags forbid: the console

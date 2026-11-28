@@ -109,8 +109,14 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Room for [`clzero_stub`]s near the title's code: where it is and the bytes used.
-static STUBS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// Room for [`clzero_stub`]s near the title's code: where each area is and the bytes used.
+/// A `jmp rel32` reaches 2 GB, and the title's DLLs can lie further than that from its exe
+/// (and from each other), so a loop the areas so far cannot reach gets one of its own near it.
+/// With a single area made near the first loop, a loop out of its reach was quietly left to
+/// the emulation (kem e0850f13: the clzero test failed about one run in four for it).
+static STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+/// Areas made at most: 16 of 64 KiB, never freed.
+const STUB_AREAS: usize = 16;
 pub(crate) const STUBS_LEN: usize = 64 << 10;
 
 /// Memory for code within reach of a `jmp rel32` at `at`.
@@ -135,20 +141,38 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     let &[a, b, c, d, e, _, _, x, y, z, 0x72, 0xf4] = code else {
         return false;
     };
+    // a jump that would cross 16 aligned bytes, or a loop of a form the stub does not take:
+    // no area helps, so none is made for it
+    if (at & 15) + 5 > 16 || clzero_stub(at, at, [x, y, z]).is_none() {
+        return false;
+    }
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
-        *stubs = near(at).map(|place| (place, 0));
-    }
-    let Some((place, used)) = stubs.as_mut() else {
+    // the stub as it would be at the end of an area: its code and the jump to it, if the area
+    // is in reach and has the room
+    let fits = |&(place, used): &(usize, usize)| {
+        let stub = place + used;
+        let body = clzero_stub(at, stub, [x, y, z])?;
+        let jump = jump(at, stub)?;
+        (used + body.len() <= STUBS_LEN).then_some((body, jump))
+    };
+    let found = match stubs.iter().position(|area| fits(area).is_some()) {
+        Some(i) => Some(i),
+        // none in reach: a new one near this loop
+        None if stubs.len() < STUB_AREAS => near(at).map(|place| {
+            stubs.push((place, 0));
+            tracing::debug!(areas = stubs.len(), place = format_args!("{place:#x}"), "clzero stub area made near a loop");
+            stubs.len() - 1
+        }),
+        None => None,
+    };
+    let Some(i) = found else {
         return false;
     };
+    let Some((body, jump)) = fits(&stubs[i]) else {
+        return false;
+    };
+    let (place, used) = &mut stubs[i];
     let stub = *place + *used;
-    let (Some(body), Some(jump)) = (clzero_stub(at, stub, [x, y, z]), jump(at, stub)) else {
-        return false;
-    };
-    if *used + body.len() > STUBS_LEN || (at & 15) + 5 > 16 {
-        return false;
-    }
     // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code.
     unsafe {
         std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
@@ -350,6 +374,47 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
     Some(to.min(end))
 }
 
+/// Lines [`zero_through_fault`] zeroed, since the start.
+static THROUGH_FAULT: AtomicU64 = AtomicU64::new(0);
+
+/// Zeroes the 64-byte line at `line` with ordinary stores, for a line [`writable`] refused that
+/// is committed or reserved all the same: write-protected on purpose, as the write-watch guards
+/// over the host copies of view memory make it (`watch.rs`), whose vectored handler is first in
+/// the chain and opens a guarded block for the title's own stores. The console's `clzero`
+/// faults into such a handler as any store does; here it is an illegal instruction the handler
+/// never sees, so refusing the line left that exception unhandled and ended the run
+/// (0xc000001d, fx b3b65aa2, fork issue #1380: 22 minutes into the opening on a CPU without
+/// CLZERO). These stores fault inside this handler instead, the guard opens the block, and the
+/// stores complete (a fault nothing resolves ends the run, as the title's own store would).
+/// False, with nothing written, for free memory: the exception stays the title's.
+///
+/// # Safety
+/// The title owns the line, as it owns the line of the instruction being emulated.
+unsafe fn zero_through_fault(line: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let found = unsafe { VirtualQuery(line as *const _, &mut m, size_of_val(&m)) } != 0;
+    ASKED.fetch_add(1, Relaxed);
+    if !found || (m.State != MEM_COMMIT && m.State != MEM_RESERVE) {
+        return false;
+    }
+    let words = line as *mut u64;
+    for i in 0..8 {
+        // SAFETY: see the function's contract; a fault here is resolved by the runtime's
+        // handlers or ends the run, as the title's own store would.
+        unsafe { words.add(i).write_volatile(0) };
+    }
+    if THROUGH_FAULT.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            line = format_args!("{line:#x}"),
+            "clzero on a line that is not writable: zeroed with plain stores through the guard's fault (logged once)"
+        );
+    }
+    true
+}
+
 /// An illegal instruction at `ctx.Rip`: a console-only one is emulated and stepped over
 /// (`CONTINUE_EXECUTION`); anything else returns 0 (the crash report and the title's handlers
 /// see it).
@@ -425,11 +490,16 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             // with an address-size prefix (0x67) the line is at EAX, zero-extended
             let a32 = code[..len - 3].contains(&0x67);
             let line = (if a32 { ctx.Rax & 0xFFFF_FFFF } else { ctx.Rax } as usize) & !63;
-            if !writable(line, 64) {
-                return 0; // the real instruction faults there too
+            if writable(line, 64) {
+                // SAFETY: the 64-byte line is committed and writable.
+                unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
+            } else {
+                // SAFETY: the line the instruction zeroes.
+                let zeroed = unsafe { zero_through_fault(line) };
+                if !zeroed {
+                    return 0; // free memory: the real instruction faults there too
+                }
             }
-            // SAFETY: the 64-byte line is committed and writable.
-            unsafe { std::ptr::write_bytes(line as *mut u8, 0, 64) };
         }
         ConsoleOnly::ClzeroLoop { end_reg } => {
             // the whole `clzero; add rax,40h; cmp rax,end; jb` loop at once
@@ -466,9 +536,15 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
                 unsafe { std::ptr::write_bytes(at as *mut u8, 0, to - at) };
                 at = to;
             }
-            let done = (at - first) / 64;
+            let mut done = (at - first) / 64;
             if done == 0 {
-                return 0;
+                // Its first line is not writable: that line through a fault, then the loop
+                // goes on after it (free memory: the real loop faults there too).
+                // SAFETY: the line the instruction zeroes.
+                if !unsafe { zero_through_fault(first) } {
+                    return 0;
+                }
+                done = 1;
             }
             ZEROED.fetch_add((done * 64) as u64, Relaxed);
             ctx.Rax = ctx.Rax.wrapping_add((done * 64) as u64);
@@ -529,7 +605,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             emulated,
             asked = ASKED.load(Relaxed),
             zeroed_mb = ZEROED.load(Relaxed) >> 20,
-            "console CPU instructions emulated so far, the times Windows was asked about memory for them, and what clzero loops zeroed"
+            through_fault = THROUGH_FAULT.load(Relaxed),
+            "console CPU instructions emulated so far, the times Windows was asked about memory for them, what clzero loops zeroed, and the lines zeroed through a fault"
         );
     }
     CONTINUE_EXECUTION
@@ -649,5 +726,99 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    /// (fx b3b65aa2, #1380) Memory kept from the title's stores until one faults, read-only as
+    /// the write-watch guards make it, or reserved and not committed, with a stand-in for such a
+    /// handler at the front of the chain: it opens a page of this reservation on a write.
+    /// `clzero` on such a line, alone or as the 12-byte loop, zeroes it through that fault;
+    /// free memory is still refused.
+    #[test]
+    fn clzero_on_guarded_or_uncommitted_lines_faults_into_the_runtime_s_handlers() {
+        use std::sync::atomic::AtomicUsize;
+        use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+        use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler};
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const PAGES: usize = 3;
+        static BASE: AtomicUsize = AtomicUsize::new(0);
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn open(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system passes the exception being dispatched.
+            let r = unsafe { &*(*info).ExceptionRecord };
+            let base = BASE.load(Relaxed);
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION
+                || r.NumberParameters < 2
+                || r.ExceptionInformation[0] != 1
+                || !(base..base + PAGES * 0x1000).contains(&r.ExceptionInformation[1])
+            {
+                return 0; // EXCEPTION_CONTINUE_SEARCH
+            }
+            let page = r.ExceptionInformation[1] & !0xfff;
+            let mut old = 0;
+            // SAFETY: a page of the test's own reservation.
+            unsafe {
+                assert!(!VirtualAlloc(page as _, 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+                VirtualProtect(page as _, 0x1000, PAGE_READWRITE, &mut old);
+            }
+            OPENED.fetch_add(1, Relaxed);
+            -1 // EXCEPTION_CONTINUE_EXECUTION
+        }
+        // Page 0 committed, filled and made read-only; pages 1 and 2 only reserved.
+        // SAFETY: the test's own reservation, released at the end with the handler removed.
+        let (base, handler) = unsafe {
+            let base = VirtualAlloc(std::ptr::null(), PAGES * 0x1000, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(base, 0);
+            assert!(!VirtualAlloc(base as _, 0x1000, MEM_COMMIT, PAGE_READWRITE).is_null());
+            std::ptr::write_bytes(base as *mut u8, 0xAA, 0x1000);
+            let mut old = 0;
+            VirtualProtect(base as _, 0x1000, PAGE_READONLY, &mut old);
+            BASE.store(base, Relaxed);
+            (base, AddVectoredExceptionHandler(1, Some(open)))
+        };
+        assert!(!handler.is_null());
+        // Each run on a fresh copy of the code: the loop is replaced by a jump at its first fault.
+        let run = |code: &[u8], rax: usize, r10: usize| {
+            let code = code.to_vec();
+            // SAFETY: plain data.
+            let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+            ctx.Rip = code.as_ptr() as u64;
+            ctx.Rax = rax as u64;
+            ctx.R10 = r10 as u64;
+            // SAFETY: the context points at `code`; the lines are the test's.
+            let r = unsafe { emulate(&mut ctx) };
+            (r, ctx.Rip - code.as_ptr() as u64, ctx.Rax as usize)
+        };
+        let page = |p: usize| {
+            // SAFETY: opened (committed read-write) by the handler before this reads it.
+            unsafe { std::slice::from_raw_parts((base + p * 0x1000) as *const u8, 0x1000) }
+        };
+        let lone = [0x0F, 0x01, 0xFC, 0x90];
+        // A guarded line: zeroed through the fault, the rest of the page left as it was.
+        assert_eq!(run(&lone, base + 0x45, 0), (CONTINUE_EXECUTION, 3, base + 0x45));
+        assert_eq!(OPENED.load(Relaxed), 1);
+        assert!(page(0)[0x40..0x80].iter().all(|&b| b == 0));
+        assert!(page(0)[..0x40].iter().chain(&page(0)[0x80..]).all(|&b| b == 0xAA));
+        // A line never committed: the same.
+        assert_eq!(run(&lone, base + 0x1080, 0).0, CONTINUE_EXECUTION);
+        assert_eq!(OPENED.load(Relaxed), 2);
+        assert!(page(1)[0x80..0xC0].iter().all(|&b| b == 0));
+        // The 12-byte loop `clzero; add rax, 40h; cmp rax, r10; jb` starting on a line never
+        // committed: its first line through the fault, the instruction then runs again at the
+        // next line, and the rest of the block is zeroed whole.
+        let lp = [0x0F, 0x01, 0xFC, 0x48, 0x83, 0xC0, 0x40, 0x4C, 0x39, 0xD0, 0x72, 0xF4, 0x90];
+        let (start, end) = (base + 0x2000, base + 0x2400);
+        assert_eq!(run(&lp, start, end), (CONTINUE_EXECUTION, 0, start + 64), "the next line, the same instruction");
+        assert_eq!(OPENED.load(Relaxed), 3);
+        assert_eq!(run(&lp, start + 64, end), (CONTINUE_EXECUTION, 12, end), "the rest, then past the loop");
+        assert!(page(2)[..0x400].iter().all(|&b| b == 0));
+        // SAFETY: removes the handler and releases the reservation made above.
+        unsafe {
+            RemoveVectoredExceptionHandler(handler);
+            VirtualFree(base as _, 0, MEM_RELEASE);
+        }
+        // Free memory: refused, the exception stays the title's.
+        assert_eq!(run(&lone, base + 0x40, 0).0, 0);
     }
 }

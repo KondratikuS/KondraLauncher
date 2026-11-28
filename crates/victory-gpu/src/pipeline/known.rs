@@ -214,6 +214,12 @@ pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
 
+/// The stack a thread that makes host pipelines gets: that of the pipeline
+/// workers (`VICTORY_PIPELINE_STACK_MB`, 16 by default; marv#966).
+pub fn stack_bytes() -> usize {
+    super::make::stack_bytes()
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether

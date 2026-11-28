@@ -93,7 +93,14 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                                 println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            // One with no host pipeline was left out (a
+                            // pipeline the run's switches leave out, such as
+                            // `CS_RaytracingResolve` without the structure
+                            // builder) or refused: not done, so that a warm
+                            // with other switches still makes it (tnv 5ed66db7).
+                            if there {
+                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                            }
                         });
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
@@ -194,16 +201,29 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
-        let told = match came {
-            None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-        };
-        if told.and_then(|()| out.flush()).is_err() {
-            // Whoever asked is gone.
-            std::process::exit(1);
-        }
-    });
+    // On a thread with the pipeline workers' stack (`VICTORY_PIPELINE_STACK_MB`),
+    // not the main thread's 1 MB: the driver's compiler (NVIDIA's at least)
+    // overflows a small one, and the pipeline comes out refused (marv#966).
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .name("victory-warm".into())
+            .stack_size(known::stack_bytes())
+            .spawn_scoped(s, || {
+                known::make(dir, &these, |n, came| {
+                    let told = match came {
+                        None => writeln!(out, "at {n}"),
+                        Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+                    };
+                    if told.and_then(|()| out.flush()).is_err() {
+                        // Whoever asked is gone.
+                        std::process::exit(1);
+                    }
+                })
+            })
+            .map(|t| t.join())
+    })
+    .context("the warm thread")?
+    .map_err(|_| anyhow::anyhow!("a pipeline build panicked"))?;
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
