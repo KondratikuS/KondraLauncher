@@ -2830,7 +2830,7 @@ fn host_texture_as(
                 tracing::info!(
                     so_far = n,
                     mb = IN_PC_MADE[1].load(Relaxed) >> 20,
-                    "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=0: they wait)"
+                    "textures made in the PC's memory, the card having no room (VICTORY_TEXTURES_IN_PC=1)"
                 );
             }
         }
@@ -2843,7 +2843,9 @@ fn host_texture_as(
 
 /// Host copies of textures the title fills, made while the card has no room
 /// for them, go into the PC's memory, which the card reads over the bus
-/// (`VICTORY_TEXTURES_IN_PC=0`: they wait for room, as before). Ported from
+/// (off by default; `VICTORY_TEXTURES_IN_PC=1`: on. Off since 29.11: the
+/// textures made there showed "confetti" on faces, runs base/noamb/face3p,
+/// and were made anew by the thousand). Ported from
 /// readmet3xt-lab foxhound 7c535276: with the card at its line (Series S, a
 /// budget of 6 GB) faces and surfaces of the opening stayed black while
 /// 2,700 textures waited; read from the PC's memory they are slower to
@@ -2852,7 +2854,7 @@ fn host_texture_as(
 #[cfg(windows)]
 pub(crate) fn textures_in_pc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_IN_PC").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_IN_PC").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether a texture may be made in the PC's memory now ([`textures_in_pc`]):

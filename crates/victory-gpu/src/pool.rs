@@ -85,8 +85,9 @@ pub(crate) fn on() -> bool {
 }
 
 /// Whether a new block of textures is made only while the card has room for
-/// it (on by default; `VICTORY_POOL_GATE=0`: whenever no block has room, as
-/// before).
+/// it (off by default; `VICTORY_POOL_GATE=1`: on). Off since 29.11: with it
+/// on, faces and arms showed "confetti" (runs face3t, base, noamb; clean
+/// with it and `VICTORY_TEXTURES_IN_PC` off, at no cost in fps).
 ///
 /// A block is 64 MiB and goes back to the card only when its last texture
 /// does ([`Pool::reclaim`]). The texture queue and the sweep
@@ -108,7 +109,7 @@ pub(crate) fn on() -> bool {
 /// is moved, and nothing is given back that was not before.
 pub(crate) fn gate() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_GATE").is_some_and(|v| v == "1"))
 }
 
 /// Whether a piece is cut from the fullest block that has room for it (off
@@ -254,7 +255,7 @@ pub(crate) fn log_blocks(memory: Option<[u64; 4]>) {
          line of {line} MB ({:.1} % of a budget of {budget} MB, the queue weighs {weighed} MB): {}; since the start {made} \
          blocks made, {not_made} blocks not made for want of room, {past} made without room for textures that could not wait, \
          {given} given back; textures waiting for a place: {no_place_now} looks since the last line, {no_place} since the start",
-        if gate() { "" } else { " (VICTORY_POOL_GATE=0: a block is made whenever none has room)" },
+        if gate() { "" } else { " (VICTORY_POOL_GATE off: a block is made whenever none has room)" },
         n * 64,
         free >> 20,
         h0 >> 20,

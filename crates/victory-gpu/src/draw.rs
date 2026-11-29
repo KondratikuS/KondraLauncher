@@ -961,6 +961,17 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// Whether a texture with no place in the blocks (`crate::pool::gate`) is
+/// made in the PC's memory while that has room, instead of waiting with its
+/// slot showing the texture it showed before (off by default;
+/// `VICTORY_POOL_FULL_IN_PC=1`: on). Only with `VICTORY_TEXTURES_IN_PC` on.
+/// Run 29.11 15:26 with it on: 1000+ textures went to the PC's memory and
+/// the confetti on faces stayed, so the slots' waiting is not its cause.
+fn pool_full_in_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FULL_IN_PC").is_some_and(|v| v == "1"))
+}
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -3392,7 +3403,19 @@ impl State {
             // at again after 1, 2, 4, ... frames, at most about four
             // seconds. (A bake cannot wait: its textures get their block.)
             // (Ported from fxceless/VIctory 2eade68c.)
-            if room && !input && crate::pool::full() && !baking && sync.is_none() && !required {
+            // While the PC's memory has room the host copy goes there instead
+            // of waiting (`resource::textures_in_pc`): a slot the title gave
+            // to a new texture would otherwise go on showing the old one
+            // ("confetti" on faces and arms, runs 29.11 base/noamb/face3t;
+            // clean with `VICTORY_POOL_GATE=0`). `VICTORY_POOL_FULL_IN_PC=0`:
+            // it waits, as before.
+            let full_in_pc = room
+                && !input
+                && crate::pool::full()
+                && pool_full_in_pc()
+                && crate::resource::pc_room(memory);
+            let _in_pc_full = full_in_pc.then(crate::resource::InPc::new);
+            if room && !full_in_pc && !input && crate::pool::full() && !baking && sync.is_none() && !required {
                 let held = heap.handle(index).and_then(crate::descriptor::view);
                 let wanted = held.as_ref().and_then(crate::descriptor::host::placed_texture).or(held);
                 if let Some(View::Shader(wanted, _)) = wanted
