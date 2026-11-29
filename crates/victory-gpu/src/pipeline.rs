@@ -61,6 +61,17 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// The title's own hash of the program, only for a container made from
+    /// pieces (`pieces`); None for every container the title passed itself,
+    /// so with `VICTORY_PIPELINE_PIECES` unset it is None everywhere and `is`
+    /// is plain hash equality (kem 84f0ab41).
+    #[cfg(windows)]
+    program: Option<victory_shader::pieces::ProgramHash>,
+    /// The logged hashes of the title's own containers of the same program,
+    /// from the book of earlier runs (`known::stock_hashes`), resolved on
+    /// first ask by `stands_for`.
+    #[cfg(windows)]
+    stock: OnceLock<Vec<String>>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -102,7 +113,27 @@ pub(crate) fn kept() -> [u64; 7] {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_of(stage, std::borrow::Cow::Borrowed(bytes))
+}
+
+/// The shared container for `bytes`, which are kept as they are when they
+/// come owned and no pipeline had them yet (a container put together from
+/// loose pieces, `pieces`: read from title memory once, into this; kem
+/// 807966e7).
+fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> Arc<Shader> {
+    #[cfg(windows)]
+    let find_program = pieces::asked();
+    #[cfg(not(windows))]
+    let find_program = false;
+    shader_keyed(stage, bytes, find_program)
+}
+
+/// `shader_of`, with whether to read the program key of a container made from
+/// pieces: only a run that makes some needs it, so with the switch unset the
+/// title's containers are not parsed again under the lock.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn shader_keyed(stage: &'static str, bytes: std::borrow::Cow<[u8]>, find_program: bool) -> Arc<Shader> {
+    let full = blake3::hash(&bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -113,9 +144,15 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
+                // the hash above stays the container's own: the pipeline library and the shader
+                // cache key on it, and a pipeline from pieces must not share a key with a stock one
+                #[cfg(windows)]
+                program: find_program.then(|| victory_shader::pieces::program_of_pieces(&bytes)).flatten(),
+                #[cfg(windows)]
+                stock: OnceLock::new(),
+                container: bytes.into_owned(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -179,6 +216,11 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
+                // a container from pieces that did not translate is kept
+                // for the next run, which refuses it (`pieces::refuse_untranslated`)
+                if done.is_err() {
+                    pieces::note_untranslated(&self.container);
+                }
                 done.ok()
             })
             .as_ref()
@@ -187,22 +229,55 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// The logged hashes of the title's own containers that hold this
+    /// program, for a shader made from pieces (empty for any other, and when
+    /// the book of earlier runs has none). The first ask of a shader from
+    /// pieces may wait for the index of the book that `known::prime` builds
+    /// on a worker; every later ask is a read.
+    fn stands_for(&self) -> &[String] {
+        match self.program {
+            None => &[],
+            Some(p) => self.stock.get_or_init(|| known::stock_hashes(&p)),
+        }
+    }
+
+    /// Whether this shader is the program that the title's container with
+    /// logged hash `stock` holds: the same hash, or (for a pipeline made from
+    /// pieces, whose containers are ours and so have other hashes) a title
+    /// container of the same program. The stock hash lists of the layer are
+    /// matched through this; for a shader not from pieces it is one string
+    /// comparison (kem 84f0ab41).
+    pub(crate) fn is(&self, stock: &str) -> bool {
+        self.hash == stock || self.stands_for().iter().any(|h| h == stock)
+    }
+
+    /// Whether the program carries `name` (one of `known::NAMES`): in its
+    /// own container, or for a shader from pieces, which holds no names as
+    /// text, in a title container of the same program that the book of
+    /// earlier runs has.
+    pub(crate) fn has_name(&self, name: &[u8]) -> bool {
+        self.container.windows(name.len()).any(|w| w == name)
+            || self.program.is_some_and(|p| known::program_named(&p, name))
+    }
+}
+
+#[cfg(windows)]
+impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
+        use victory_shader::Container;
         let c = Container::parse(&self.container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-        victory_shader::native_programs(part.data).ok()
+        victory_shader::native_programs(c.native_part()?.data).ok()
     }
 }
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let programs = match c.native_part() {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
@@ -503,7 +578,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     }
     p.shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
+        .find(|shader| hashes.iter().any(|h| shader.is(h)))
         .map(|shader| shader.hash.as_str())
 }
 
@@ -764,6 +839,8 @@ mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
+pub(crate) mod pieces;
+#[cfg(windows)]
 pub(crate) mod sampler_order;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
@@ -785,6 +862,12 @@ pub(crate) fn library_removal_note() -> String {
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
+    // pipelines from pieces are matched against the stock hash lists through
+    // the book of earlier runs, whose index is built on a worker from here,
+    // ahead of the title's first call
+    if pieces::asked() {
+        known::prime();
+    }
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
@@ -910,5 +993,70 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// a container made from pieces whose metadata ends in a 0x43 record holding `digest`
+    #[cfg(windows)]
+    fn container_from_pieces(digest: [u8; 16]) -> Vec<u8> {
+        let mut packet = [0u8; victory_shader::pieces::COMPUTE_PACKET];
+        packet[0x0c..0x12].copy_from_slice(&[8, 0, 8, 0, 1, 0]);
+        packet[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        let mut code = 0xBF81_0000u32.to_le_bytes().to_vec();
+        code.resize(16, 0);
+        // a 0x18 byte header (kind at 0, code dwords at 8), then one 32 byte record
+        let mut meta = vec![0u8; 0x18 + 32];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        meta[8..12].copy_from_slice(&((code.len() / 4) as u32).to_le_bytes());
+        meta[0x18] = 0x43;
+        meta[0x18 + 4..0x18 + 20].copy_from_slice(&digest);
+        let mut draft = victory_shader::pieces::compute(&packet, code.len(), meta.len()).unwrap();
+        let (c, m) = (draft.code.clone(), draft.metadata.clone());
+        draft.bytes[c].copy_from_slice(&code);
+        draft.bytes[m].copy_from_slice(&meta);
+        draft.bytes
+    }
+
+    /// a title style container: one HASH part (a dword of flags, then the digest)
+    #[cfg(windows)]
+    fn container_of_title(digest: [u8; 16]) -> Vec<u8> {
+        let mut out = b"DXBC".to_vec();
+        out.extend([0u8; 16]);
+        out.extend(1u32.to_le_bytes());
+        out.extend(64u32.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(36u32.to_le_bytes());
+        out.extend(b"HASH");
+        out.extend(20u32.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(digest);
+        out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shader_from_pieces_stands_for_the_stock_hash_of_its_program() {
+        let digest: [u8; 16] = std::array::from_fn(|i| i as u8 + 1);
+        let made = shader_keyed("compute", std::borrow::Cow::Owned(container_from_pieces(digest)), true);
+        assert_eq!(made.program, Some(digest));
+        // the title's own container of the same program is not from pieces
+        let stock = shader("compute", &container_of_title(digest));
+        assert_eq!(stock.program, None);
+        assert_ne!(stock.hash, made.hash);
+        // the book's answer is injected so the process wide cache folder stays untouched
+        made.stock.set(vec![stock.hash.clone()]).unwrap();
+        assert!(made.is(&stock.hash));
+        assert!(made.is(&made.hash));
+        assert!(!made.is("0000000000000000"));
+        // a title container never stands for one from pieces: plain equality
+        assert!(!stock.is(&made.hash));
+        assert!(stock.is(&stock.hash));
+        // a program the book has nothing on matches nothing but its own hash
+        let other: [u8; 16] = std::array::from_fn(|i| 0x20 + i as u8);
+        let lone = shader_keyed("compute", std::borrow::Cow::Owned(container_from_pieces(other)), true);
+        assert_eq!(lone.program, Some(other));
+        lone.stock.set(Vec::new()).unwrap();
+        assert!(lone.is(&lone.hash));
+        assert!(!lone.is(&stock.hash));
+        assert!(!lone.is(&made.hash));
     }
 }

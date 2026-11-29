@@ -61,10 +61,10 @@ pub(crate) struct Pending {
     queued_ms: AtomicU64,
 }
 
+/// Whether a compute shader of the pipeline carries `name`, a pipeline from
+/// pieces by the book's record of its program (`Shader::has_name`).
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders
-        .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+    shaders.iter().any(|s| s.stage == "compute" && s.has_name(name))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -97,17 +97,22 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
+/// The hashes are the title's own containers'; `Shader::is` also matches a
+/// pipeline made from pieces of the same program.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
+    const SCENE_INPUT: [&str; 6] = [
+        "970c4fbb3b017c0e",
+        "068c90badc86f1fd",
+        "e4a7e088c7780ce8",
+        "ebe4e53f031f5249",
+        "2cc4c197ee29e291",
+        "369cbe906ea72764",
+    ];
     shaders.iter().any(|s| {
-        matches!(
-            s.hash.as_str(),
-            "970c4fbb3b017c0e"
-                | "068c90badc86f1fd"
-                | "e4a7e088c7780ce8"
-                | "ebe4e53f031f5249"
-                | "2cc4c197ee29e291"
-                | "369cbe906ea72764"
-        ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+        SCENE_INPUT
+            .iter()
+            .chain(crate::draw::BAKE_PIXEL_SHADERS.iter())
+            .any(|h| s.is(h))
     })
 }
 

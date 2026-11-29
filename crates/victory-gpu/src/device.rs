@@ -369,6 +369,33 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    // `VICTORY_PIPELINE_PIECES=1` (read once in `pipeline::pieces::asked`,
+    // off by default; kem 807966e7 and after): make the pipeline from the
+    // loose pieces the description names (`pipeline::pieces`): a compute
+    // pipeline for 0x218, a graphics pipeline for 0x1c8. It is handed out as
+    // any other pipeline, so the book, the library and `victory warm` take it.
+    // A description not understood well enough to draw right is refused there
+    // with its reason, logged once per reason and counted, and the call then
+    // answers as with the switch unset. Unset, nothing here is different.
+    #[cfg(windows)]
+    if crate::pipeline::pieces::asked() {
+        let made = match SLOT {
+            0x218 => crate::pipeline::pieces::compute(desc, _iid, out),
+            _ => crate::pipeline::pieces::graphics(desc, _iid, out),
+        };
+        let (answer, refusals) = pieces_counted(SLOT, made);
+        if let Some(answer) = answer {
+            return answer;
+        }
+        if calls <= 4 || calls.is_power_of_two() {
+            tracing::info!(
+                slot = format_args!("{:#x}", SLOT),
+                calls,
+                refused = refusals,
+                "pipelines from pieces refused so far by this method"
+            );
+        }
+    }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
@@ -397,6 +424,58 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// Pipelines made from pieces and pieces refused, compute (0x218) then
+/// graphics (0x1c8).
+#[cfg(windows)]
+static PIECES_MADE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+#[cfg(windows)]
+static PIECES_REFUSED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Counts what `pipeline::pieces` made of a call of method `slot`: the
+/// answer for the title when a pipeline was made (the first of each kind is
+/// logged, later ones at powers of two), or none and how many this method
+/// has refused (each distinct reason is logged once, with the count so far).
+#[cfg(windows)]
+fn pieces_counted(slot: usize, made: Result<HRESULT, &'static str>) -> (Option<HRESULT>, u64) {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering::Relaxed;
+    let (k, kind) = if slot == 0x218 { (0, "compute") } else { (1, "graphics") };
+    match made {
+        Ok(answer) => {
+            let n = PIECES_MADE[k].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    slot = format_args!("{slot:#x}"),
+                    kind,
+                    made = n,
+                    refused = PIECES_REFUSED[k].load(Relaxed),
+                    answer = format_args!("{:#x}", answer as u32),
+                    "a pipeline made from pieces (VICTORY_PIPELINE_PIECES; first of its kind, then at powers of two)"
+                );
+            }
+            (Some(answer), PIECES_REFUSED[k].load(Relaxed))
+        }
+        Err(why) => {
+            let n = PIECES_REFUSED[k].fetch_add(1, Relaxed) + 1;
+            // (a handful of reasons at most: each is a string of the
+            // parsers', so the list stays short)
+            static REFUSED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+            let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+            if !refused.contains(&why) {
+                refused.push(why);
+                tracing::warn!(
+                    slot = format_args!("{slot:#x}"),
+                    kind,
+                    refused = n,
+                    made = PIECES_MADE[k].load(Relaxed),
+                    "a pipeline is not made from its pieces: {why} (logged once for this reason)"
+                );
+            }
+            (None, n)
+        }
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -477,6 +556,23 @@ static FUNCTIONS: Table<160> = {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// What `pipeline::pieces` answers is counted per kind: a made pipeline
+    /// gives the title its answer, a refusal gives none and adds to the count.
+    #[cfg(windows)]
+    #[test]
+    fn pieces_are_counted_by_kind() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = [0, 1].map(|k| (PIECES_MADE[k].load(Relaxed), PIECES_REFUSED[k].load(Relaxed)));
+        assert_eq!(pieces_counted(0x218, Ok(S_OK)).0, Some(S_OK));
+        let (answer, refused) = pieces_counted(0x1c8, Err("a test refusal"));
+        assert_eq!(answer, None);
+        assert!(refused > before[1].1);
+        let (_, again) = pieces_counted(0x1c8, Err("a test refusal"));
+        assert!(again > refused);
+        assert!(PIECES_MADE[0].load(Relaxed) > before[0].0);
+        assert!(PIECES_REFUSED[0].load(Relaxed) >= before[0].1);
+    }
 
     fn create_as(iid: &Iid) -> (HRESULT, This) {
         let version = CHECKED_VERSION;
