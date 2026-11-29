@@ -1412,6 +1412,42 @@ pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
     .unwrap_or_default()
 }
 
+/// The slots of the view heap whose view shows title texture `resource`
+/// (by the resource itself) or lies in its memory `[at, at + len)` (a view
+/// the title placed there), at most 32: slot and view in a few words
+/// (diagnostics: which views read a render target; `VICTORY_TARGET_READERS`
+/// in `crate::capture`). Only slots the host made are seen.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn slots_showing(resource: usize, memory: Option<(u64, u64)>) -> Vec<(u32, String)> {
+    super::with_view_heap(|host| {
+        let mut out = Vec::new();
+        for slot in 0..host.count {
+            let Some(key) = host.made.get(slot).filter(|&k| k != 0) else {
+                continue;
+            };
+            let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
+                continue;
+            };
+            let hit = match &view {
+                View::Shader(r, _) | View::Unordered(r, ..) => *r == resource,
+                View::Placed(_, _, d) => {
+                    let a = u64::from(d[10]) | u64::from(d[11]) << 32;
+                    memory.is_some_and(|(at, len)| a >= at && a < at.saturating_add(len))
+                }
+                _ => false,
+            };
+            if hit {
+                out.push((slot, format!("{view:?}").chars().take(240).collect()));
+                if out.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        out
+    })
+    .unwrap_or_default()
+}
+
 /// For `crate::book`: the bytes of up to `n` descriptors of the view heap from
 /// slot `at` on (from the first twin on, where `at` lies before it and past
 /// the others), as the card's heap has them: the first slot, the bytes, and

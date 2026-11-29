@@ -415,9 +415,52 @@ pub(crate) fn dump_targets(frame: u64) {
         if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
             continue;
         }
+        readers(frame, *resource, &d);
+        // `VICTORY_DUMP_ONLY=<w>x<h>`: only targets of that size are saved
+        // (all of them took the game to a crawl: 1,431 files for six frames).
+        static ONLY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(only) = ONLY.get_or_init(|| std::env::var("VICTORY_DUMP_ONLY").ok().filter(|v| !v.is_empty()))
+            && *only != format!("{}x{}", d.Width, d.Height)
+        {
+            continue;
+        }
         // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
         dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+    }
+}
+
+/// `VICTORY_TARGET_READERS=<w>x<h>` (or `1`: every target): for a dumped
+/// target of that size, says where its title memory is and which slots of
+/// the view heap show it, by the resource or by a view placed in its
+/// memory. Made to find how the phone's screen reads the 512x1024 target
+/// its interface is drawn to (run phonecap, 29.11): the interface is drawn,
+/// the screen shows black.
+fn readers(frame: u64, resource: usize, d: &D3D12_RESOURCE_DESC) {
+    static WANT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(want) = WANT.get_or_init(|| std::env::var("VICTORY_TARGET_READERS").ok().filter(|v| !v.is_empty()))
+    else {
+        return;
+    };
+    if want != "1" && *want != format!("{}x{}", d.Width, d.Height) {
+        return;
+    }
+    let memory = crate::resource::texture_memory(resource as crate::object::This).and_then(|(at, desc)| {
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+        Some((at as u64, crate::resource::placed_bytes(&words)?)).filter(|&(at, _)| at != 0)
+    });
+    let slots = crate::descriptor::host::slots_showing(resource, memory);
+    tracing::info!(
+        frame,
+        target = format_args!("{resource:#x}"),
+        size = format_args!("{}x{} f{}", d.Width, d.Height, d.Format.0),
+        memory = ?memory.map(|(at, len)| format!("{at:#x}+{len:#x}")),
+        slots = slots.len(),
+        "TARGET READERS: where the target's memory is, and the view heap's slots that show it"
+    );
+    for (slot, view) in slots {
+        tracing::info!(frame, target = format_args!("{resource:#x}"), slot, "TARGET READER {view}");
     }
 }
 
