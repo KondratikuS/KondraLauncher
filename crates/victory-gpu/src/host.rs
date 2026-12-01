@@ -4686,11 +4686,11 @@ fn read_backs(list: &HostList) {
             }
             if invocations != 0 && !CAPTURE_WORK_FOUND.swap(true, Ordering::Relaxed) {
                 tracing::info!(hash, frame, invocations, "capture probe: nonzero GPU work");
-                if let Some(folder) = std::env::var_os("VICTORY_RECORD") {
-                    if let Err(err) = std::fs::write(std::path::Path::new(&folder).join("go"), b"gpu work") {
-                        tracing::warn!(%err, "capture trigger write failed");
-                        CAPTURE_WORK_FOUND.store(false, Ordering::Relaxed);
-                    }
+                if let Some(folder) = std::env::var_os("VICTORY_RECORD")
+                    && let Err(err) = std::fs::write(std::path::Path::new(&folder).join("go"), b"gpu work")
+                {
+                    tracing::warn!(%err, "capture trigger write failed");
+                    CAPTURE_WORK_FOUND.store(false, Ordering::Relaxed);
                 }
             }
         }
