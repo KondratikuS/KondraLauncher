@@ -461,6 +461,26 @@ fn in_place_indirect(arguments: u64, kind: u32) {
     ranges.entry(arguments >> 20).or_default()[slot] += 1;
 }
 
+/// Since the last line: reads of views the title placed, in another format,
+/// in the memory of a texture the host writes; those read as views of that
+/// texture itself (`crate::resource::alias_view`), and the others (the
+/// texture's texels in a host copy of the view's own, copied when the
+/// texture changed: `crate::texture::alias`).
+static ALIAS_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// With the frame line: [`ALIAS_READS`] per frame over `frames`.
+pub(crate) fn alias_reads_line(frames: f64) {
+    let [through, copied] = [0, 1].map(|i| ALIAS_READS[i].swap(0, Ordering::Relaxed));
+    if through + copied == 0 {
+        return;
+    }
+    tracing::info!(
+        "views placed in the memory of textures the host writes, reads per frame: {:.1} of the texture itself in the view's format (VICTORY_ALIAS_VIEW=1), {:.1} of a copy of it",
+        through as f64 / frames,
+        copied as f64 / frames
+    );
+}
+
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
 pub(crate) fn in_place_indirect_line(frames: f64) {
@@ -5099,8 +5119,24 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            // (Or the view is one of that texture's own host copy, in its
+            // format, `crate::resource::alias_view`: then the texture is read
+            // where it is, as any texture a shader reads, and nothing is
+            // copied.)
+            let source = crate::resource::alias_of(*resource as This);
+            if source.is_none() {
+                crate::resource::alias_gone(*resource as This);
+            }
+            let through = source
+                .as_ref()
+                .filter(|source| crate::resource::alias_through(*resource as This, source.get()))
+                .map(|source| source.get() as usize);
+            let aliased = through.is_some()
+                || source.as_ref().is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            if source.is_some() {
+                ALIAS_READS[usize::from(through.is_none())].fetch_add(1, Ordering::Relaxed);
+            }
+            let resource = &through.unwrap_or(*resource);
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
