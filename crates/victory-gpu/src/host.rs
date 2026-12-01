@@ -1216,6 +1216,70 @@ mod tests {
         }
     }
 
+    /// A source the runtime's record shows in part is read view by view: what
+    /// the views show, zeros for the holes, what is there without a word of
+    /// the runtime's as it is, and zeros for a view that went without a word.
+    #[test]
+    fn copies_read_around_the_holes_the_views_tell_of() {
+        use windows_sys::Win32::System::Memory::*;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const K: usize = 64 << 10;
+        const N: usize = 6 * K;
+        // SAFETY: a placeholder and a section of our own; pages are touched
+        // only while mapped.
+        unsafe {
+            let process = GetCurrentProcess();
+            let base = VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                N,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(base, 0);
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, N as u32, std::ptr::null());
+            assert!(!section.is_null());
+            crate::title_memory_section(section as usize, N as u64, true);
+            let mut expected = vec![0u8; N];
+            // Blocks 2 and 5 stay holes; 1 is mapped with no word of it; 4 is
+            // told of and then unmapped with no word of that.
+            for (block, told) in [(0, true), (1, false), (3, true), (4, true)] {
+                let to = base + block * K;
+                VirtualFree(to as *mut _, K, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+                let view = MapViewOfFile3(
+                    section,
+                    process,
+                    to as *const _,
+                    (block * K) as u64,
+                    K,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                assert_eq!(view.Value as usize, to);
+                (to as *mut u8).write_bytes(block as u8 + 1, K);
+                if told {
+                    crate::title_memory_view(to, K, section as usize, (block * K) as u64);
+                }
+                if block == 4 {
+                    assert_ne!(UnmapViewOfFile2(process, view, MEM_PRESERVE_PLACEHOLDER), 0);
+                } else {
+                    expected[block * K..(block + 1) * K].fill(block as u8 + 1);
+                }
+            }
+            for (from, to) in [(27, N - 27), (0, N), (K + 5, 3 * K + 9), (2 * K, 3 * K), (4 * K + 1, N), (3 * K, 4 * K)] {
+                let mut out = vec![0xee; N];
+                super::copy_mapped(out.as_mut_ptr().add(from), (base + from) as *const u8, to - from, false);
+                assert_eq!(out[from..to], expected[from..to], "{from:#x}..{to:#x}");
+                assert!(out[..from].iter().chain(&out[to..]).all(|&v| v == 0xee), "{from:#x}..{to:#x}");
+            }
+            crate::inplace::views_gone(base, N);
+        }
+    }
+
     use super::*;
 
     /// A render target asked to stay on the card is counted as asked, not
@@ -9534,6 +9598,27 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
     }
+    // A source with holes the runtime knows of (views of physical pages with
+    // unmapped blocks between them: the windows of title memory mostly have
+    // some) is read view by view, and only what lies between is asked about.
+    // Read whole, it failed at the first hole by a fault, which under Wine is
+    // a signal, its one memory lock and an exception sent to our handler:
+    // 1,050 such faults a second in the prologue (run vm2), each followed by
+    // the questions below anyway. `VICTORY_COPY_BY_VIEWS=0`: as before.
+    // (Not for the small copies, 10,000 fills a frame of some hundred bytes
+    // each: the look at the record would cost them more than it saves.)
+    static BY_VIEWS: OnceLock<bool> = OnceLock::new();
+    if !title_dst
+        && len >= 4096
+        && *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_COPY_BY_VIEWS").is_none_or(|v| v != "0"))
+    {
+        let start = src as usize;
+        let runs = crate::inplace::shown_runs(start, len);
+        if !runs.is_empty() && runs[0] != (start, len) {
+            read_around(src, dst, len, &runs);
+            return;
+        }
+    }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
     let since = crate::watch::changes();
@@ -9563,6 +9648,30 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+}
+
+/// Reads `[src, src + len)` into host memory at `dst`, of which views show
+/// `runs` (in order, inside the range, not all of it): each run in one go,
+/// by pieces if that fails (a mapping changed since the look); what lies
+/// between them as [`read_sparse`] does, the host asked what is there (holes
+/// read as zeros; memory of another kind beside the views is read).
+fn read_around(src: *const u8, dst: *mut u8, len: usize, runs: &[(usize, usize)]) {
+    let start = src as usize;
+    let between = |from: usize, to: usize| {
+        if from < to {
+            read_sparse(from as *const u8, dst.wrapping_add(from - start), to - from);
+        }
+    };
+    let mut done = start;
+    for &(at, n) in runs {
+        between(done, at);
+        let to = dst.wrapping_add(at - start);
+        if !read(at as *const u8, to, n) {
+            read_pieces(at as *const u8, to, n);
+        }
+        done = at + n;
+    }
+    between(done, start + len);
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
