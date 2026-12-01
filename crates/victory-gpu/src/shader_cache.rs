@@ -97,6 +97,7 @@ fn build() -> [u8; 32] {
         for name in ["VICTORY_DEFRAG", "VICTORY_LDS_FLAGS"] {
             bytes.push(u8::from(std::env::var_os(name).is_none_or(|v| v != "0")));
         }
+        bytes.push(u8::from(victory_shader::emit::lds_lockstep_enabled()));
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
