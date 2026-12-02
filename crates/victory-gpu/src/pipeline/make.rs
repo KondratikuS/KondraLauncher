@@ -143,7 +143,13 @@ impl Pending {
             key.update(s.stage.as_bytes());
             key.update(s.hash.as_bytes());
         }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        key.update(
+            graphics
+                .as_ref()
+                .map(|g| g.describe())
+                .unwrap_or_default()
+                .as_bytes(),
+        );
         let required_initialization = required_initialization(&shaders);
         let scene_input = required_initialization || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
@@ -151,7 +157,8 @@ impl Pending {
             || scene_input;
         let key = key.finalize().to_hex()[..32].to_owned();
         let refused = left_out(&shaders).is_none() && super::library::refused(&key);
-        let left_out = left_out(&shaders).or(refused.then_some("its making ended a thread in an earlier run, left out"));
+        let left_out = left_out(&shaders)
+            .or(refused.then_some("its making ended a thread in an earlier run, left out"));
         let pending = Pending {
             screen,
             scene_input,
@@ -174,7 +181,12 @@ impl Pending {
         };
         if refused {
             static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-            if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(pending.key.clone()) {
+            if SAID
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_default()
+                .insert(pending.key.clone())
+            {
                 pending.say_refused();
             }
         }
@@ -300,7 +312,10 @@ fn wait_budget() -> Duration {
 fn screen_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
+        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10_000);
         Duration::from_millis(millis)
     })
 }
@@ -314,7 +329,11 @@ fn screen_budget() -> Duration {
 fn wait_again_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_AGAIN_MS").ok()?.trim().parse::<u64>().ok()?;
+        let millis = std::env::var("VICTORY_PIPELINE_WAIT_AGAIN_MS")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
         tracing::info!(millis, "host pipeline wait budget after its first frame");
         Some(Duration::from_millis(millis))
     })
@@ -356,7 +375,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if first_use {
         super::library::note_used(&p.key);
     }
-    let age_at_request = p.made.get().is_none().then(|| p.created_at.elapsed().as_millis() as u64);
+    let age_at_request = p
+        .made
+        .get()
+        .is_none()
+        .then(|| p.created_at.elapsed().as_millis() as u64);
     if age_at_request.is_some() {
         start(p, REQUESTED);
         if p.required_initialization || (p.graphics.is_none() && compute_waits()) {
@@ -427,7 +450,9 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || (early_list() && super::library::wanted_early(&p.key))) {
+    if !p.shaders.is_empty()
+        && (p.scene_input || (early_list() && super::library::wanted_early(&p.key)))
+    {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -470,7 +495,11 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = if screen {
+        screen_budget()
+    } else {
+        wait_budget()
+    };
     if budget.is_zero() {
         return;
     }
@@ -486,7 +515,8 @@ fn wait(p: &Pending, frame: u64) {
     }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
+    static SPENT: [Mutex<(u64, Duration)>; 2] =
+        [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
     let again = if screen { None } else { wait_again_budget() };
     let shared = shared_budget();
@@ -501,10 +531,14 @@ fn wait(p: &Pending, frame: u64) {
         // wait for it at once. Only what is taken here is given back below.
         if let Some(again) = again.filter(|_| !left.is_zero()) {
             let mine = frame.wrapping_add(1);
-            let first = match p.first_wait.compare_exchange(0, mine, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => mine,
-                Err(first) => first,
-            };
+            let first =
+                match p
+                    .first_wait
+                    .compare_exchange(0, mine, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => mine,
+                    Err(first) => first,
+                };
             left = left.min(budget_for(first, frame, budget, Some(again)));
         }
         if shared {
@@ -523,7 +557,10 @@ fn wait(p: &Pending, frame: u64) {
         if rest.is_zero() {
             break;
         }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        held = done
+            .wait_timeout(held, rest)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
     drop(held);
     let waited = started.elapsed().min(left);
@@ -560,8 +597,11 @@ fn wait(p: &Pending, frame: u64) {
 /// Whether `p` has been in the making for longer than a second.
 fn making_long(p: &Pending) -> bool {
     static WAIT_LONG: OnceLock<bool> = OnceLock::new();
-    !*WAIT_LONG.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_LONG").is_some_and(|v| v == "1"))
-        && p.began.get().is_some_and(|t| t.elapsed() > Duration::from_secs(1))
+    !*WAIT_LONG
+        .get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_LONG").is_some_and(|v| v == "1"))
+        && p.began
+            .get()
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(1))
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -583,7 +623,11 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            (worker_count(
+                None,
+                std::thread::available_parallelism().map_or(2, |n| n.get()),
+            ) / 4)
+                .max(1)
         }
     })
 }
@@ -614,7 +658,11 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        self.push_as(
+            p,
+            priority,
+            slow_limit() != usize::MAX && super::library::slow(&p.key),
+        )
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -638,11 +686,15 @@ impl Queue {
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
-            std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
+            std::iter::from_fn(|| list.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self
+                .requested
+                .pop_front()
+                .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -675,7 +727,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            PEAK.fetch_max(
+                WAITING.fetch_add(1, Ordering::Relaxed) + 1,
+                Ordering::Relaxed,
+            );
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -749,21 +804,34 @@ fn spawn_worker(i: usize) -> bool {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    let lowest = !screens_only
+                        && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                        let priority = if lowest {
+                            THREAD_PRIORITY_LOWEST
+                        } else {
+                            THREAD_PRIORITY_BELOW_NORMAL
+                        };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
                     loop {
                         let p = next(screens_only);
                         // SAFETY: a plain query of this thread.
-                        let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-                        *NOW_MAKING[i.min(NOW_MAKING.len() - 1)].lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(Making { pipeline: p.clone(), thread: tid, since: Instant::now() });
+                        let tid =
+                            unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                        *NOW_MAKING[i.min(NOW_MAKING.len() - 1)]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(Making {
+                            pipeline: p.clone(),
+                            thread: tid,
+                            since: Instant::now(),
+                        });
                         p.make();
-                        *NOW_MAKING[i.min(NOW_MAKING.len() - 1)].lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *NOW_MAKING[i.min(NOW_MAKING.len() - 1)]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -800,7 +868,9 @@ static NOW_MAKING: [Mutex<Option<Making>>; 80] = [const { Mutex::new(None) }; 80
 /// Whether the thread with id `tid` has ended (or is no more).
 fn ended(tid: u32) -> bool {
     use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{GetExitCodeThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::System::Threading::{
+        GetExitCodeThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
     // SAFETY: plain queries of a thread of this process, its handle closed.
     unsafe {
         let Ok(thread) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else {
@@ -842,7 +912,9 @@ fn reap() {
         let dead = {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             match slot.as_ref() {
-                Some(m) if m.since.elapsed() > Duration::from_secs(2) && ended(m.thread) => slot.take(),
+                Some(m) if m.since.elapsed() > Duration::from_secs(2) && ended(m.thread) => {
+                    slot.take()
+                }
                 _ => None,
             }
         };
@@ -852,7 +924,9 @@ fn reap() {
             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             queue.slow_now = queue.slow_now.saturating_sub(1);
         }
-        let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w.saturating_sub(1)));
+        let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+            Some(w.saturating_sub(1))
+        });
         let again = rescues() && !p.rescued.swap(true, Ordering::AcqRel) && rescue(p.clone());
         tracing::warn!(
             pipeline = %hashes(p),
@@ -872,7 +946,9 @@ fn reap() {
     }
     let gone: Vec<Making> = {
         let mut rescuing = RESCUING.lock().unwrap_or_else(|e| e.into_inner());
-        let (gone, alive) = std::mem::take(&mut *rescuing).into_iter().partition(|m| m.pipeline.made.get().is_some() || ended(m.thread));
+        let (gone, alive) = std::mem::take(&mut *rescuing)
+            .into_iter()
+            .partition(|m| m.pipeline.made.get().is_some() || ended(m.thread));
         *rescuing = alive;
         gone
     };
@@ -911,7 +987,10 @@ fn rescue(p: Arc<Pending>) -> bool {
     rescue_with(p, |p| HostPipeline::new(&p.shaders, p.graphics.as_deref()))
 }
 
-fn rescue_with(p: Arc<Pending>, build: impl FnOnce(&Pending) -> Option<HostPipeline> + Send + 'static) -> bool {
+fn rescue_with(
+    p: Arc<Pending>,
+    build: impl FnOnce(&Pending) -> Option<HostPipeline> + Send + 'static,
+) -> bool {
     let (tell, told) = std::sync::mpsc::channel();
     let pipeline = p.clone();
     let started = std::thread::Builder::new()
@@ -929,8 +1008,17 @@ fn rescue_with(p: Arc<Pending>, build: impl FnOnce(&Pending) -> Option<HostPipel
     if started.is_err() {
         return false;
     }
-    let Ok(thread) = told.recv() else { return false };
-    RESCUING.lock().unwrap_or_else(|e| e.into_inner()).push(Making { pipeline: p, thread, since: Instant::now() });
+    let Ok(thread) = told.recv() else {
+        return false;
+    };
+    RESCUING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Making {
+            pipeline: p,
+            thread,
+            since: Instant::now(),
+        });
     true
 }
 
@@ -962,7 +1050,12 @@ fn stalled(p: &Pending, waited: Duration) {
         .filter_map(|(i, w)| {
             let w = w.lock().unwrap_or_else(|e| e.into_inner());
             w.as_ref().map(|m| {
-                format!("{i}: {} on thread {} for {} ms", hashes(&m.pipeline), m.thread, m.since.elapsed().as_millis())
+                format!(
+                    "{i}: {} on thread {} for {} ms",
+                    hashes(&m.pipeline),
+                    m.thread,
+                    m.since.elapsed().as_millis()
+                )
             })
         })
         .collect();
@@ -1024,24 +1117,36 @@ fn drop_test(p: &Arc<Pending>) {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_PSO_DROP_TEST").is_some_and(|v| v == "1")) {
         return;
     }
-    ALL.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(p));
+    ALL.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Arc::downgrade(p));
     STARTED.call_once(|| {
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(25));
             let all = ALL.lock().unwrap_or_else(|e| e.into_inner());
             let (mut made, mut dropped) = (0, 0);
             for p in all.iter().filter_map(std::sync::Weak::upgrade) {
-                let Some(Some(host)) = p.made.get() else { continue };
+                let Some(Some(host)) = p.made.get() else {
+                    continue;
+                };
                 made += 1;
                 if p.used.load(Ordering::Relaxed) {
                     continue;
                 }
                 use windows::core::Interface;
                 // SAFETY: diagnostic; drops the one reference the host pipeline holds.
-                drop(unsafe { windows::Win32::Graphics::Direct3D12::ID3D12PipelineState::from_raw(host.pso.as_raw()) });
+                drop(unsafe {
+                    windows::Win32::Graphics::Direct3D12::ID3D12PipelineState::from_raw(
+                        host.pso.as_raw(),
+                    )
+                });
                 dropped += 1;
             }
-            tracing::warn!(made, dropped, "PSO DROP TEST: unused host pipelines released");
+            tracing::warn!(
+                made,
+                dropped,
+                "PSO DROP TEST: unused host pipelines released"
+            );
         });
     });
 }
@@ -1104,7 +1209,10 @@ mod tests {
             // be waiting after that budget, rather than returning pending.
             let early = result.recv_timeout(Duration::from_millis(650));
             release.send(()).unwrap();
-            assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            assert!(matches!(
+                early,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
             assert!(!result.recv_timeout(Duration::from_secs(10)).unwrap());
         });
         assert!(p.made.get().is_some());
@@ -1153,11 +1261,15 @@ mod tests {
             let p = Arc::new(p);
             ends_its_thread(p.clone());
             let started = Instant::now();
-            while !p.building.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+            while !p.building.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10)
+            {
                 std::thread::yield_now();
             }
             let told = waits_for(&p);
-            assert!(told.recv_timeout(Duration::from_millis(300)).is_err(), "the second caller waits");
+            assert!(
+                told.recv_timeout(Duration::from_millis(300)).is_err(),
+                "the second caller waits"
+            );
             assert!(rescue_with(p.clone(), move |_| {
                 if rescue_ends_too {
                     // SAFETY: as above, the rescue thread.
@@ -1167,14 +1279,23 @@ mod tests {
             }));
             if rescue_ends_too {
                 let started = Instant::now();
-                while !p.failed.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+                while !p.failed.load(Ordering::Acquire)
+                    && started.elapsed() < Duration::from_secs(10)
+                {
                     reap();
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                assert!(p.failed.load(Ordering::Acquire), "given up once the rescue ended too");
+                assert!(
+                    p.failed.load(Ordering::Acquire),
+                    "given up once the rescue ended too"
+                );
                 assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(false));
             } else {
-                assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(true), "made by the rescue");
+                assert_eq!(
+                    told.recv_timeout(Duration::from_secs(10)),
+                    Ok(true),
+                    "made by the rescue"
+                );
                 assert!(!p.failed.load(Ordering::Acquire));
             }
         }

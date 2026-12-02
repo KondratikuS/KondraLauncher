@@ -93,23 +93,40 @@ pub(super) fn submit(
     let mut single_submit = false;
     if r.settings.always && matches!(phase.stage, Stage::Waiting) {
         static TARGET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-        if let Some(hash) = TARGET.get_or_init(|| std::env::var("VICTORY_RECORD_ON_DIRECT").ok()
-            .filter(|value| value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))) {
-            let matched = closed.iter().flatten().filter_map(|(commands, _)| commands.as_ref()).find_map(|bytes| {
-                let mut selected = false;
-                let names = lock(&r.names);
-                for command in Cmd::all(bytes).ok()? {
-                    match command {
-                        Cmd::Pipeline { pso } => selected = names.get(&pso).is_some_and(|name| name.contains(hash)),
-                        Cmd::Dispatch { groups } if selected && !groups.contains(&0) => return Some(groups),
-                        _ => {}
+        if let Some(hash) = TARGET.get_or_init(|| {
+            std::env::var("VICTORY_RECORD_ON_DIRECT")
+                .ok()
+                .filter(|value| {
+                    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        }) {
+            let matched = closed
+                .iter()
+                .flatten()
+                .filter_map(|(commands, _)| commands.as_ref())
+                .find_map(|bytes| {
+                    let mut selected = false;
+                    let names = lock(&r.names);
+                    for command in Cmd::all(bytes).ok()? {
+                        match command {
+                            Cmd::Pipeline { pso } => {
+                                selected = names.get(&pso).is_some_and(|name| name.contains(hash))
+                            }
+                            Cmd::Dispatch { groups } if selected && !groups.contains(&0) => {
+                                return Some(groups);
+                            }
+                            _ => {}
+                        }
                     }
-                }
-                None
-            });
+                    None
+                });
             if let Some(groups) = matched {
                 single_submit = true;
-                tracing::info!(hash, ?groups, "frame recorder: capturing from matching nonempty direct dispatch submission");
+                tracing::info!(
+                    hash,
+                    ?groups,
+                    "frame recorder: capturing from matching nonempty direct dispatch submission"
+                );
                 match Capture::new(r) {
                     Ok(capture) => phase.stage = Stage::Capturing(Box::new(capture)),
                     Err(error) => stop(r, &mut phase, &*error),
@@ -136,7 +153,10 @@ pub(super) fn submit(
     drop(states);
     if single_submit && let Stage::Capturing(capture) = &mut phase.stage {
         let _ours = Ours::new();
-        if let Err(error) = capture.finish(r) { stop(r, &mut phase, &*error); return; }
+        if let Err(error) = capture.finish(r) {
+            stop(r, &mut phase, &*error);
+            return;
+        }
         r.watching.store(false, Ordering::SeqCst);
         r.arm(false);
         let done = std::mem::replace(&mut phase.stage, Stage::Done);
@@ -656,24 +676,51 @@ impl Capture {
     }
 
     /// Buffers the CPU sees that were not known yet.
-    fn initial_cpu_inputs(&mut self, recorder: &Recorder, reads: &Reads) -> Result<Vec<Delta>, Fault> {
-        let resources: Vec<_> = read(&recorder.resources).values().filter(|resource|
-            resource.is_buffer() && matches!(resource.seen, Seen::Cached | Seen::Combined)).cloned().collect();
+    fn initial_cpu_inputs(
+        &mut self,
+        recorder: &Recorder,
+        reads: &Reads,
+    ) -> Result<Vec<Delta>, Fault> {
+        let resources: Vec<_> = read(&recorder.resources)
+            .values()
+            .filter(|resource| {
+                resource.is_buffer() && matches!(resource.seen, Seen::Cached | Seen::Combined)
+            })
+            .cloned()
+            .collect();
         let chunk = 8 << 20;
-        let (staging, mapping) = gpu::buffer(&self.worker.device, D3D12_HEAP_TYPE_READBACK, chunk, D3D12_RESOURCE_FLAG_NONE)?;
+        let (staging, mapping) = gpu::buffer(
+            &self.worker.device,
+            D3D12_HEAP_TYPE_READBACK,
+            chunk,
+            D3D12_RESOURCE_FLAG_NONE,
+        )?;
         let mut deltas = Vec::new();
         for resource in resources {
-            let ranges = reads.pages(resource.id, resource.desc.width as usize, self.viewed.contains(&resource.id));
-            if ranges.is_empty() || !lock(&recorder.held).contains_key(&resource.id) { continue; }
+            let ranges = reads.pages(
+                resource.id,
+                resource.desc.width as usize,
+                self.viewed.contains(&resource.id),
+            );
+            if ranges.is_empty() || !lock(&recorder.held).contains_key(&resource.id) {
+                continue;
+            }
             let object = resource.object();
             for (start, end) in ranges {
                 for offset in (start..end).step_by(chunk as usize) {
                     let len = (end - offset).min(chunk as usize);
-                    self.worker.run(|list| unsafe { list.CopyBufferRegion(&staging, 0, &*object, offset as u64, len as u64) })?;
+                    self.worker.run(|list| unsafe {
+                        list.CopyBufferRegion(&staging, 0, &*object, offset as u64, len as u64)
+                    })?;
                     let bytes = unsafe { std::slice::from_raw_parts(mapping.cast::<u8>(), len) };
                     let file = self.delta_at.fetch_add(len as u64, Ordering::Relaxed);
                     write_at(&self.deltas, bytes, file)?;
-                    deltas.push(Delta { res: resource.id, at: offset as u64, len: len as u64, file });
+                    deltas.push(Delta {
+                        res: resource.id,
+                        at: offset as u64,
+                        len: len as u64,
+                        file,
+                    });
                 }
             }
         }
@@ -902,7 +949,11 @@ impl Capture {
             reads.note(&Cmd::all(l)?);
         }
         let deltas = self.timed("what the CPU changed", |capture| {
-            if single_submit { capture.initial_cpu_inputs(r, &reads) } else { capture.changed(r, &reads) }
+            if single_submit {
+                capture.initial_cpu_inputs(r, &reads)
+            } else {
+                capture.changed(r, &reads)
+            }
         })?;
         let mut numbers = Vec::new();
         for l in lists {

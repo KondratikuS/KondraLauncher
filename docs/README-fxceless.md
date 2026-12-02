@@ -315,6 +315,7 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_POKE=[<hash>@]<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say); in every build, not only `diagnostics`. With `<hash>@` only into the build whose image hash (`victory-image-<hash>.dll`) starts with it. The launchers set `b99f876b74d4a77f@71b6330:1`: that build's 30 s watchdog (its write to 0 at +0x23cf683) starts over while the bit is set. `off`: nothing |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
 | `VICTORY_KEYS_UNTIL=<file>` | no more of those keys once the file is there (a script makes it when the world draws: a run with nobody at the keyboard) |
+| `VICTORY_SAMPLER_ORDER=0` | static samplers in the order each process meets them; by default they are made in the order of `pipelines/static-samplers.txt`, so the driver's disk cache finds pipelines again across runs (from VIctory-NVIDIA) |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |

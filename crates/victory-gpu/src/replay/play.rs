@@ -365,7 +365,11 @@ pub fn title_shaders(folder: &Path) -> Result<std::collections::BTreeSet<(String
                 && let Some(hash) = title_hash(p, *blob)
             {
                 let at = p.name.find(hash).unwrap_or(0);
-                let stage = p.name[..at].trim_end().rsplit(['[', ' ']).next().unwrap_or("");
+                let stage = p.name[..at]
+                    .trim_end()
+                    .rsplit(['[', ' '])
+                    .next()
+                    .unwrap_or("");
                 all.insert((stage.to_owned(), hash.to_owned()));
             }
         }
@@ -432,15 +436,21 @@ pub fn dump(folder: &Path, text: &str) -> Result<Vec<String>> {
 /// frame), and before them the frame's buffers: `--listing`.
 pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> Result<()> {
     let frame = Frame::read(&find(folder)?.join("frame.bin"))?;
-    let pipelines: HashMap<u32, &str> =
-        frame.pipelines.iter().map(|p| (p.id, p.name.as_str())).collect();
+    let pipelines: HashMap<u32, &str> = frame
+        .pipelines
+        .iter()
+        .map(|p| (p.id, p.name.as_str()))
+        .collect();
     for r in &frame.resources {
         if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
             let place = match &r.place {
                 Place::Committed { props, .. } => format!("{:?}", gpu::seen(props)),
                 other => format!("{other:?}"),
             };
-            line(&format!("buffer {} {} bytes, {place}: {}", r.id, r.desc.width, r.name));
+            line(&format!(
+                "buffer {} {} bytes, {place}: {}",
+                r.id, r.desc.width, r.name
+            ));
         } else {
             let d = &r.desc;
             line(&format!(
@@ -458,10 +468,16 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
                 continue;
             }
             line(&format!("list {here} of submission {i}"));
-            for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?.iter().enumerate() {
+            for (n, c) in Cmd::all(&frame.lists[l as usize].commands.0)?
+                .iter()
+                .enumerate()
+            {
                 match c {
                     Cmd::Pipeline { pso } => {
-                        line(&format!("{n} Pipeline {pso} {}", pipelines.get(pso).copied().unwrap_or_default()));
+                        line(&format!(
+                            "{n} Pipeline {pso} {}",
+                            pipelines.get(pso).copied().unwrap_or_default()
+                        ));
                     }
                     c => line(&format!("{n} {c:?}")),
                 }
@@ -500,7 +516,10 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             stamps_b.push(player.once(options, &mut b)?);
         }
         out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
-        out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
+        out.push((
+            "with the experiments".into(),
+            player.finish(options, b, &stamps_b)?,
+        ));
         return Ok(out);
     }
     let what = if options.edited() {
@@ -508,7 +527,9 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
     } else {
         "unchanged"
     };
-    let report = player.run(options).map_err(|e| player.stage_error("running the frame", e))?;
+    let report = player
+        .run(options)
+        .map_err(|e| player.stage_error("running the frame", e))?;
     out.push((what.into(), report));
     Ok(out)
 }
@@ -653,17 +674,24 @@ impl Player {
             *at = Instant::now();
         };
         let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)
+        player
+            .make_resources(options.buffers, &options.only_buffers)
             .map_err(|e| player.stage_error("recreating resources", e))?;
         step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())
+        player
+            .make_pipelines(options.shaders.as_deref())
             .map_err(|e| player.stage_error("recreating pipelines", e))?;
         step("pipelines", &mut at);
-        player.make_descriptors().map_err(|e| player.stage_error("recreating descriptors", e))?;
+        player
+            .make_descriptors()
+            .map_err(|e| player.stage_error("recreating descriptors", e))?;
         step("descriptors", &mut at);
-        player.load_contents().map_err(|e| player.stage_error("loading captured contents", e))?;
+        player
+            .load_contents()
+            .map_err(|e| player.stage_error("loading captured contents", e))?;
         step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)
+        player
+            .make_masters(options.buffers, options.restore)
             .map_err(|e| player.stage_error("making restoration copies", e))?;
         step("copies to restore from", &mut at);
         let steps: Vec<String> = steps
@@ -701,19 +729,24 @@ impl Player {
             if let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>()
                 && let Ok(out) = dred.GetAutoBreadcrumbsOutput1()
             {
-                    let mut node = out.pHeadAutoBreadcrumbNode;
-                    for _ in 0..128 {
-                        if node.is_null() { break; }
-                        let n = &*node;
-                        if !n.pLastBreadcrumbValue.is_null() && !n.pCommandHistory.is_null() {
-                            let done = *n.pLastBreadcrumbValue;
-                            if done < n.BreadcrumbCount {
-                                let op = (*n.pCommandHistory.add(done as usize)).0;
-                                details.push(format!("DRED: command {done}/{} op {op}", n.BreadcrumbCount));
-                            }
-                        }
-                        node = n.pNext;
+                let mut node = out.pHeadAutoBreadcrumbNode;
+                for _ in 0..128 {
+                    if node.is_null() {
+                        break;
                     }
+                    let n = &*node;
+                    if !n.pLastBreadcrumbValue.is_null() && !n.pCommandHistory.is_null() {
+                        let done = *n.pLastBreadcrumbValue;
+                        if done < n.BreadcrumbCount {
+                            let op = (*n.pCommandHistory.add(done as usize)).0;
+                            details.push(format!(
+                                "DRED: command {done}/{} op {op}",
+                                n.BreadcrumbCount
+                            ));
+                        }
+                    }
+                    node = n.pNext;
+                }
             }
         }
         error.context(format!("replay {stage}\n{}", details.join("\n")))
@@ -776,13 +809,21 @@ impl Player {
     }
 
     fn make_resources(&mut self, buffers: Buffers, only: &[String]) -> Result<()> {
-        let alias_targets: HashSet<u32> = self.commands.iter().flatten().flat_map(|c| match c {
-            Cmd::Barriers { all } => all.iter().flat_map(|b| match b {
-                Barrier::Alias { before, after, .. } => vec![*before, *after],
+        let alias_targets: HashSet<u32> = self
+            .commands
+            .iter()
+            .flatten()
+            .flat_map(|c| match c {
+                Cmd::Barriers { all } => all
+                    .iter()
+                    .flat_map(|b| match b {
+                        Barrier::Alias { before, after, .. } => vec![*before, *after],
+                        _ => Vec::new(),
+                    })
+                    .collect::<Vec<_>>(),
                 _ => Vec::new(),
-            }).collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }).collect();
+            })
+            .collect();
         // A heap of memory the CPU sees becomes one the card may write too:
         // what the CPU wrote is put back by the card.
         let props = |p: &wire::HeapProps, buffer: bool| -> D3D12_HEAP_PROPERTIES {
@@ -824,7 +865,10 @@ impl Player {
         for h in &self.frame.heaps {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
-                Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
+                Properties: props(
+                    &h.props,
+                    only.is_empty() && used_by_buffers_only.contains(&h.id),
+                ),
                 Alignment: h.alignment,
                 Flags: replay_heap_flags(h.flags),
             };
@@ -893,15 +937,24 @@ impl Player {
                             // named by its recorded aliasing barriers.
                             let allocation = self.device.GetResourceAllocationInfo(0, &[desc]);
                             let mut heap: Option<ID3D12Heap> = None;
-                            self.device.CreateHeap(&D3D12_HEAP_DESC {
-                                SizeInBytes: allocation.SizeInBytes,
-                                Alignment: allocation.Alignment,
-                                Properties: p,
-                                Flags: D3D12_HEAP_FLAG_NONE,
-                            }, &mut heap)?;
+                            self.device.CreateHeap(
+                                &D3D12_HEAP_DESC {
+                                    SizeInBytes: allocation.SizeInBytes,
+                                    Alignment: allocation.Alignment,
+                                    Properties: p,
+                                    Flags: D3D12_HEAP_FLAG_NONE,
+                                },
+                                &mut heap,
+                            )?;
                             let heap = heap.context("no heap for an untracked alias resource")?;
-                            let result = self.device.CreatePlacedResource(&heap, 0, &desc,
-                                D3D12_RESOURCE_STATE_COMMON, None, &mut made);
+                            let result = self.device.CreatePlacedResource(
+                                &heap,
+                                0,
+                                &desc,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                None,
+                                &mut made,
+                            );
                             self._heaps.insert(r.id, heap);
                             result
                         } else {
@@ -947,7 +1000,9 @@ impl Player {
             }
         }
         if failed > 0 {
-            bail!("{failed} resources could not be made again; the incomplete frame is not submitted");
+            bail!(
+                "{failed} resources could not be made again; the incomplete frame is not submitted"
+            );
         }
         if buffers != Buffers::AsRecorded {
             self.notes.push(format!(
@@ -1024,7 +1079,11 @@ impl Player {
                         let taken = std::cell::Cell::new(false);
                         let mut m = super::pso::make(&device, &p.parts, root, |i| {
                             let other = shaders.and_then(|dir| {
-                                let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
+                                let own = || {
+                                    frame.codes.get(i as usize).map(|c| {
+                                        c.hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+                                    })
+                                };
                                 let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
                                 std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
                             });
@@ -2122,7 +2181,11 @@ impl Player {
                 if let Some((list, command)) = o.until
                     && here >= list
                 {
-                    let from = if here > list { 0 } else { (command + 1).min(cmds.len()) };
+                    let from = if here > list {
+                        0
+                    } else {
+                        (command + 1).min(cmds.len())
+                    };
                     let rest = cmds.split_off(from);
                     cmds.extend(edit::barriers_only(rest));
                 }
@@ -3110,7 +3173,8 @@ impl Player {
                 if !o.wait_lists {
                     self.worker.queue.ExecuteCommandLists(all);
                     if o.pace > 0.0 {
-                        let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
+                        let until =
+                            Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
                         while Instant::now() < until {
                             std::thread::yield_now();
                         }
@@ -3118,7 +3182,9 @@ impl Player {
                     continue;
                 }
                 for l in all {
-                    self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
+                    self.worker
+                        .queue
+                        .ExecuteCommandLists(std::slice::from_ref(l));
                     self.worker.idle()?;
                 }
             }
@@ -3136,7 +3202,11 @@ impl Player {
     /// Runs the frame as the options say.
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
-        let _awake = if o.awake { crate::host::awake::start(&self.device, || true) } else { None };
+        let _awake = if o.awake {
+            crate::host::awake::start(&self.device, || true)
+        } else {
+            None
+        };
         let mut stamps = Vec::new();
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
@@ -3199,7 +3269,12 @@ impl Player {
     }
 
     /// The report after the last run.
-    fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+    fn finish(
+        &mut self,
+        o: &Options,
+        (built, mut report): (Sends, Report),
+        stamps: &[Vec<u64>],
+    ) -> Result<Report> {
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
@@ -3219,7 +3294,11 @@ impl Player {
     fn detail(&self, built: &Sends, stamps: &[Vec<u64>], o: &Options, report: &mut Report) {
         let mut kinds: BTreeMap<&str, (Vec<f64>, u32)> = BTreeMap::new();
         let mut shaders: HashMap<u32, (Vec<f64>, u32)> = HashMap::new();
-        let loops = if stamps.len() > 2 { &stamps[1..] } else { stamps };
+        let loops = if stamps.len() > 2 {
+            &stamps[1..]
+        } else {
+            stamps
+        };
         for stamps in loops {
             let mut of_kind: BTreeMap<&str, (f64, u32)> = BTreeMap::new();
             let mut of_shader: HashMap<u32, (f64, u32)> = HashMap::new();
@@ -3248,7 +3327,9 @@ impl Player {
             }
         }
         let kinds = kinds.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));
-        let shaders = shaders.into_iter().map(|(k, (ms, n))| (k, (median(&ms), n)));
+        let shaders = shaders
+            .into_iter()
+            .map(|(k, (ms, n))| (k, (median(&ms), n)));
         report.categories = kinds
             .into_iter()
             .map(|(k, (ms, n))| (k.to_owned(), ms, n))
@@ -3263,7 +3344,11 @@ impl Player {
         report.shaders = all
             .into_iter()
             .map(|(ms, n, pso)| {
-                let name = match self.objects.get(&(pso & !COPY_TO)).filter(|_| pso & COPY_TO != 0) {
+                let name = match self
+                    .objects
+                    .get(&(pso & !COPY_TO))
+                    .filter(|_| pso & COPY_TO != 0)
+                {
                     Some(o) => {
                         let r = &self.frame.resources[o.index];
                         format!("copies to #{} {}", pso & !COPY_TO, r.name)
@@ -3486,7 +3571,11 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
+fn make_device(
+    frame: &Frame,
+    debug: bool,
+    breadcrumbs: bool,
+) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
     // SAFETY: plain creation and queries.
     unsafe {
         if debug {
@@ -3580,30 +3669,58 @@ mod tests {
 
     #[test]
     fn a_cross_adapter_buffer_replays_in_an_owned_heap() {
-        let Some(host) = crate::host::host() else { return };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         let recorded = gpu::from_desc(&D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Alignment: 65536,
-            Width: 65536, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 65536,
+            Width: 65536,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, ..Default::default()
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+            ..Default::default()
         });
         let mut heap: Option<ID3D12Heap> = None;
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a complete owned heap and an in-range placed buffer. The
         // recorded cross-adapter buffer is recreated without shared memory.
         unsafe {
-            host.device.CreateHeap(&D3D12_HEAP_DESC {
-                SizeInBytes: 65536, Alignment: 65536,
-                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                Flags: replay_heap_flags(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0
-                    | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0
-                    | D3D12_HEAP_FLAG_SHARED.0
-                    | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0),
-            }, &mut heap).unwrap();
-            host.device.CreatePlacedResource(heap.as_ref().unwrap(), 0,
-                &replay_resource_desc(&recorded), D3D12_RESOURCE_STATE_COPY_DEST,
-                None, &mut buffer).unwrap();
+            host.device
+                .CreateHeap(
+                    &D3D12_HEAP_DESC {
+                        SizeInBytes: 65536,
+                        Alignment: 65536,
+                        Properties: D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        Flags: replay_heap_flags(
+                            D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0
+                                | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0
+                                | D3D12_HEAP_FLAG_SHARED.0
+                                | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0,
+                        ),
+                    },
+                    &mut heap,
+                )
+                .unwrap();
+            host.device
+                .CreatePlacedResource(
+                    heap.as_ref().unwrap(),
+                    0,
+                    &replay_resource_desc(&recorded),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .unwrap();
         }
         let buffer = buffer.unwrap();
         let (upload, data) = host.upload_buffer(256).unwrap();
@@ -3615,8 +3732,11 @@ mod tests {
         unsafe {
             std::ptr::copy_nonoverlapping(expected.as_ptr().cast::<u8>(), data, 256);
             list.list.CopyBufferRegion(&buffer, 0, &upload, 0, 256);
-            list.list.ResourceBarrier(&[crate::host::transition(&buffer,
-                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
             list.list.CopyBufferRegion(&readback, 0, &buffer, 0, 256);
         }
         list.close();

@@ -116,7 +116,12 @@ fn parse(set: &str) -> Set {
     if set == "off" || set == "0" {
         return Set::Off;
     }
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    let number = |t: &str| {
+        t.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+    };
     match set.strip_prefix("constant:") {
         Some(level) => number(level).map_or(Set::Off, Set::Constant),
         None => number(set).map_or(Set::Off, Set::Estimate),
@@ -156,12 +161,20 @@ fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_AIR").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+        set.trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
     })
 }
 
 fn multiple(set: &str) -> f32 {
-    set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(0.0)
+    set.trim()
+        .parse()
+        .ok()
+        .filter(|v: &f32| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
 }
 
 /// The most the in-scatter marched along rays holds, as a multiple of the
@@ -180,7 +193,11 @@ fn most() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_MOST").unwrap_or_default();
-        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v > 0.0).unwrap_or(4.0)
+        set.trim()
+            .parse()
+            .ok()
+            .filter(|v: &f32| v.is_finite() && *v > 0.0)
+            .unwrap_or(4.0)
     })
 }
 
@@ -197,8 +214,15 @@ fn settle() -> Option<[f32; 2]> {
 
 fn parse_settle(set: &str) -> Option<[f32; 2]> {
     let mut parts = set.split(',').map(|p| p.trim().parse::<f32>().ok());
-    let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
-    let jump = parts.next().flatten().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(3.0);
+    let ms = parts
+        .next()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+    let jump = parts
+        .next()
+        .flatten()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(3.0);
     Some([ms, jump])
 }
 
@@ -529,13 +553,24 @@ unsafe impl Sync for Pass {}
 /// until shown not to darken rooms that are right as they are.
 fn clean() -> &'static str {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1")) { "#define CLEAN\n" } else { "" }
+    if *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_CLEAN").is_some_and(|v| v == "1")) {
+        "#define CLEAN\n"
+    } else {
+        ""
+    }
 }
 
-fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+fn make(
+    device: &ID3D12Device,
+    buffer: impl Fn(u64) -> Option<ID3D12Resource>,
+) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{}{SOURCE}", clean()), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(
+            &format!("#define {part}\n{}{SOURCE}", clean()),
+            entry,
+            s!("cs_5_1"),
+        )?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -544,9 +579,19 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
                 root = Some(crate::rootsig::make(
                     device,
                     &[
-                        Param::Constants { register: 0, count: 13 },
-                        Param::SrvTable { register: 0, count: 1, visibility: D3D12_SHADER_VISIBILITY_ALL },
-                        Param::UavTable { register: 0, count: 1 },
+                        Param::Constants {
+                            register: 0,
+                            count: 13,
+                        },
+                        Param::SrvTable {
+                            register: 0,
+                            count: 1,
+                            visibility: D3D12_SHADER_VISIBILITY_ALL,
+                        },
+                        Param::UavTable {
+                            register: 0,
+                            count: 1,
+                        },
                         Param::Uav(1),
                         Param::Uav(2),
                     ],
@@ -555,7 +600,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
                 ..Default::default()
             };
             device.CreateComputePipelineState(&desc)
@@ -567,8 +615,12 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
-    let march = (march() > 0.0).then(|| pipeline("MARCH", s!("clear_march")))
-        .and_then(|made| made.inspect_err(|e| tracing::warn!(error = %e, "no clamp of the marched in-scatter")).ok());
+    let march = (march() > 0.0)
+        .then(|| pipeline("MARCH", s!("clear_march")))
+        .and_then(|made| {
+            made.inspect_err(|e| tracing::warn!(error = %e, "no clamp of the marched in-scatter"))
+                .ok()
+        });
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -596,7 +648,10 @@ fn pass() -> Option<&'static Pass> {
 }
 
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        ..Default::default()
+    };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
@@ -691,7 +746,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run(
+                &pass.air,
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(8),
+                views.slices.div_ceil(2),
+            ),
             // (Returned above: before its program, not after.)
             Role::March => {}
             Role::Resolve => {
@@ -699,7 +759,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(
+                    &pass.raise,
+                    views.size[0].div_ceil(8),
+                    views.size[1].div_ceil(8),
+                    1,
+                );
             }
         }
     }
@@ -734,7 +799,12 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            tracing::warn!(format = d.Format.0, flags = d.Flags.0, width = d.Width, "marched in-scatter: an image that cannot be clamped");
+            tracing::warn!(
+                format = d.Format.0,
+                flags = d.Flags.0,
+                width = d.Width,
+                "marched in-scatter: an image that cannot be clamped"
+            );
         });
         return false;
     }
@@ -747,8 +817,8 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
         }
     };
     const WRITTEN: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32;
-    const READ: u32 =
-        (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32;
+    const READ: u32 = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32;
     list.settle(&copy, WRITTEN);
     list.keep(&pass.cells);
     list.keep(&pass.points);
@@ -780,7 +850,12 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     let mut said = TOLD.lock().unwrap_or_else(|e| e.into_inner());
     if *said < 4 {
         *said += 1;
-        tracing::info!(width = d.Width, height = d.Height, most = march(), "the marched in-scatter is held to the light of the room");
+        tracing::info!(
+            width = d.Width,
+            height = d.Height,
+            most = march(),
+            "the marched in-scatter is held to the light of the room"
+        );
     }
     true
 }
@@ -810,11 +885,26 @@ mod tests {
 
     #[test]
     fn roles_by_name() {
-        assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
-        assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
-        assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
-        assert_eq!(role(b"..CS_ReconstructRaymarchClassifiedFull_2d384eab_Wrapped.."), Some(Role::March));
-        assert_eq!(role(b"CS_ReconstructRaymarchClassifiedNoAlpha_2d384eab"), Some(Role::March));
+        assert_eq!(
+            role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."),
+            Some(Role::Resolve)
+        );
+        assert_eq!(
+            role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."),
+            Some(Role::Radiance)
+        );
+        assert_eq!(
+            role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"),
+            Some(Role::Air)
+        );
+        assert_eq!(
+            role(b"..CS_ReconstructRaymarchClassifiedFull_2d384eab_Wrapped.."),
+            Some(Role::March)
+        );
+        assert_eq!(
+            role(b"CS_ReconstructRaymarchClassifiedNoAlpha_2d384eab"),
+            Some(Role::March)
+        );
         assert_eq!(role(b"CS_ReconstructRaymarch_High_66f3d2a0"), None);
         assert_eq!(role(b"CS_TemporalResolve"), None);
     }
@@ -827,7 +917,12 @@ mod tests {
         };
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
         // (Made only with its switch on, so compiled here by itself.)
-        crate::host::compile(&format!("#define MARCH\n#define CLEAN\n{SOURCE}"), s!("clear_march"), s!("cs_5_1")).expect("the march clamp");
+        crate::host::compile(
+            &format!("#define MARCH\n#define CLEAN\n{SOURCE}"),
+            s!("clear_march"),
+            s!("cs_5_1"),
+        )
+        .expect("the march clamp");
         // `VICTORY_AMBIENT_CLEAN=1`'s forms of every pass.
         for (part, entry) in [
             ("KEEP", s!("keep")),
@@ -836,7 +931,12 @@ mod tests {
             ("MARCH", s!("clear_march")),
             ("RAISE", s!("raise")),
         ] {
-            crate::host::compile(&format!("#define {part}\n#define CLEAN\n{SOURCE}"), entry, s!("cs_5_1")).expect(part);
+            crate::host::compile(
+                &format!("#define {part}\n#define CLEAN\n{SOURCE}"),
+                entry,
+                s!("cs_5_1"),
+            )
+            .expect(part);
         }
     }
 
@@ -858,12 +958,21 @@ mod tests {
         // SAFETY: the upload mapping covers both complete buffers.
         unsafe {
             std::ptr::write_bytes(data, 0, (CELL_BYTES + POINT_BYTES) as usize);
-            for (buffer, offset, size) in [(&pass.cells, 0, CELL_BYTES), (&pass.points, CELL_BYTES, POINT_BYTES)] {
-                list.list.ResourceBarrier(&[crate::host::transition(buffer,
-                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            for (buffer, offset, size) in [
+                (&pass.cells, 0, CELL_BYTES),
+                (&pass.points, CELL_BYTES, POINT_BYTES),
+            ] {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    buffer,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
                 list.list.CopyBufferRegion(buffer, 0, &zero, offset, size);
-                list.list.ResourceBarrier(&[crate::host::transition(buffer,
-                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
             }
         }
         let mean_back = host.read_back_buffer(16).unwrap();
@@ -874,60 +983,132 @@ mod tests {
             (Role::Air, D3D12_RESOURCE_DIMENSION_TEXTURE3D, 4.0),
         ] {
             let desc = D3D12_RESOURCE_DESC {
-                Dimension: dimension, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
-                Format: DXGI_FORMAT_R11G11B10_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+                Dimension: dimension,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R11G11B10_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
             };
             let mut texture: Option<ID3D12Resource> = None;
             // SAFETY: sized descriptors and live outputs; one immutable UAV per image.
             let (texture, gpu_heap, cpu_heap) = unsafe {
-                host.device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-                    D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut texture).unwrap();
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        None,
+                        &mut texture,
+                    )
+                    .unwrap();
                 let texture = texture.unwrap();
                 let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default()
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
                 };
-                let cpu_heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&heap_desc).unwrap();
-                let gpu_heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..heap_desc
-                }).unwrap();
+                let cpu_heap: ID3D12DescriptorHeap =
+                    host.device.CreateDescriptorHeap(&heap_desc).unwrap();
+                let gpu_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..heap_desc
+                    })
+                    .unwrap();
                 for heap in [&cpu_heap, &gpu_heap] {
-                    host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, None, heap.GetCPUDescriptorHandleForHeapStart());
+                    host.device.CreateUnorderedAccessView(
+                        &texture,
+                        None::<&ID3D12Resource>,
+                        None,
+                        heap.GetCPUDescriptorHandleForHeapStart(),
+                    );
                 }
                 list.list.SetDescriptorHeaps(&[Some(gpu_heap.clone())]);
-                list.list.ClearUnorderedAccessViewFloat(gpu_heap.GetGPUDescriptorHandleForHeapStart(),
-                    cpu_heap.GetCPUDescriptorHandleForHeapStart(), &texture, &[value; 4], &[]);
+                list.list.ClearUnorderedAccessViewFloat(
+                    gpu_heap.GetGPUDescriptorHandleForHeapStart(),
+                    cpu_heap.GetCPUDescriptorHandleForHeapStart(),
+                    &texture,
+                    &[value; 4],
+                    &[],
+                );
                 (texture, gpu_heap, cpu_heap)
             };
             // The title passes only its image UAV for these roles. That
             // handle must never be bound to the unused depth SRV parameter.
             let image = unsafe { gpu_heap.GetGPUDescriptorHandleForHeapStart() };
-            assert!(after(&list, role, &Views { image, depth: image, size: [4, 4], slices: 1 }));
-            assert_eq!(host.log_messages(), None, "ambient recording must have no debug-layer errors");
+            assert!(after(
+                &list,
+                role,
+                &Views {
+                    image,
+                    depth: image,
+                    size: [4, 4],
+                    slices: 1
+                }
+            ));
+            assert_eq!(
+                host.log_messages(),
+                None,
+                "ambient recording must have no debug-layer errors"
+            );
             if role == Role::Air {
                 // SAFETY: all writes precede these copies; aligned footprints cover the images.
                 unsafe {
                     list.list.ResourceBarrier(&[
-                        crate::host::transition(&pass.cells, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                        crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        crate::host::transition(
+                            &pass.cells,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
+                        crate::host::transition(
+                            &texture,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        ),
                     ]);
-                    list.list.CopyBufferRegion(&mean_back, 0, &pass.cells, CELLS * 16, 16);
+                    list.list
+                        .CopyBufferRegion(&mean_back, 0, &pass.cells, CELLS * 16, 16);
                     let dst = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&image_back), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                                Format: desc.Format, Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                        pResource: std::mem::transmute_copy(&image_back),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: desc.Format,
+                                    Width: 4,
+                                    Height: 4,
+                                    Depth: 1,
+                                    RowPitch: 256,
+                                },
                             },
-                        } },
+                        },
                     };
                     let src = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        pResource: std::mem::transmute_copy(&texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            SubresourceIndex: 0,
+                        },
                     };
                     list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                    list.list.ResourceBarrier(&[crate::host::transition(&pass.cells,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    list.list.ResourceBarrier(&[crate::host::transition(
+                        &pass.cells,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
                 }
             }
             kept.push((texture, gpu_heap, cpu_heap));

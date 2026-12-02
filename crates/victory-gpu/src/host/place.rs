@@ -47,7 +47,10 @@ pub(super) fn on() -> bool {
 /// not between lists in one call. Keep a list with copies at such a
 /// boundary on both sides: earlier shader reads must decay before a copy,
 /// and copy destinations must decay before later shader reads.
-pub(super) fn submission_parts(parts: &[usize], copies: impl IntoIterator<Item = bool>) -> Vec<usize> {
+pub(super) fn submission_parts(
+    parts: &[usize],
+    copies: impl IntoIterator<Item = bool>,
+) -> Vec<usize> {
     let copies: Vec<_> = copies.into_iter().collect();
     let mut cuts = parts.to_vec();
     for (n, copied) in copies.iter().enumerate() {
@@ -66,7 +69,8 @@ const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
 /// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -139,7 +143,9 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
     join_ranges(&mut ranges, []);
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
+            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => {
+                touches(&ranges, src, src + len)
+            }
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
@@ -254,18 +260,28 @@ impl HostList {
                         return false;
                     };
                     unsafe {
-                        self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        self.list
+                            .CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                        self.list.ResourceBarrier(&[transition(
+                            &between,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
                         wait_for_all(host, &self.list);
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        self.list
+                            .CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    unsafe {
+                        self.list
+                            .CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64)
+                    };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                self.list
+                    .CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
             },
             (None, None) => return false,
         }
@@ -301,8 +317,18 @@ impl HostList {
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
             wait_for_all(host, &self.list);
-            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            self.list.CopyBufferRegion(
+                &between,
+                0,
+                &from.buffer,
+                from.offset(src as u64),
+                len as u64,
+            );
+            self.list.ResourceBarrier(&[transition(
+                &between,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
             wait_for_all(host, &self.list);
         }
         Some(between)
@@ -324,7 +350,10 @@ mod tests {
     #[test]
     fn copy_lists_keep_existing_submission_boundaries() {
         assert_eq!(submission_parts(&[2], [false; 4]), [2]);
-        assert_eq!(submission_parts(&[2], [true, false, true, false]), [1, 2, 3]);
+        assert_eq!(
+            submission_parts(&[2], [true, false, true, false]),
+            [1, 2, 3]
+        );
         assert_eq!(submission_parts(&[], [false, true, false, false]), [1, 2]);
         assert!(submission_parts(&[], [true]).is_empty());
     }
@@ -338,22 +367,33 @@ mod tests {
         let host = host().expect("real GPU required");
         let _: ID3D12InfoQueue = host.device.cast().expect("enable the debug layer");
         let _ = host.log_messages();
-        let code = compile(r#"
+        let code = compile(
+            r#"
 #define RS "SRV(t0), UAV(u0), RootConstants(num32BitConstants=1,b0)"
 ByteAddressBuffer input : register(t0);
 RWByteAddressBuffer output : register(u0);
 cbuffer C : register(b0) { uint slot; };
 [RootSignature(RS)] [numthreads(1,1,1)]
 void main() { output.Store(slot * 4, input.Load(0)); }
-"#, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+"#,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .unwrap();
         // SAFETY: the shader bytecode includes its root signature.
-        let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code).unwrap() };
+        let root: ID3D12RootSignature =
+            unsafe { host.device.CreateRootSignature(0, &code).unwrap() };
         let pso: ID3D12PipelineState = unsafe {
-            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            }).unwrap()
+            host.device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .unwrap()
         };
         for split in [false, true] {
             let (input, output) = (host.uav_buffer(256).unwrap(), host.uav_buffer(256).unwrap());
@@ -367,50 +407,75 @@ void main() { output.Store(slot * 4, input.Load(0)); }
                 data.cast::<u32>().add(1).write(0xabcdef01);
                 for slot in 0..2 {
                     let copy = host.new_list().unwrap();
-                    copy.list.CopyBufferRegion(&input, 0, &upload, slot as u64 * 4, 4);
+                    copy.list
+                        .CopyBufferRegion(&input, 0, &upload, slot as u64 * 4, 4);
                     copy.list.Close().unwrap();
                     lists.push(copy);
                     let read = host.new_list().unwrap();
                     read.list.SetComputeRootSignature(&root);
                     read.list.SetPipelineState(&pso);
-                    read.list.SetComputeRootShaderResourceView(0, input.GetGPUVirtualAddress());
-                    read.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                    read.list
+                        .SetComputeRootShaderResourceView(0, input.GetGPUVirtualAddress());
+                    read.list
+                        .SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
                     read.list.SetComputeRoot32BitConstant(2, slot, 0);
-                    read.list.Dispatch(1,1,1);
+                    read.list.Dispatch(1, 1, 1);
                     if slot == 1 {
-                        read.list.ResourceBarrier(&[transition(&output,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        read.list.ResourceBarrier(&[transition(
+                            &output,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
                         read.list.CopyBufferRegion(&back, 0, &output, 0, 8);
                     }
                     read.list.Close().unwrap();
                     lists.push(read);
                 }
-                let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
-                }).unwrap();
-                let fence: ID3D12Fence = host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap();
-                let event = CreateEventW(None,false,false,None).unwrap();
+                let queue: ID3D12CommandQueue = host
+                    .device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
                 let cmds: Vec<_> = lists.iter().map(|l| Some(l.list.cast().unwrap())).collect();
-                let cuts = if split { submission_parts(&[], [true, false, true, false]) } else { Vec::new() };
+                let cuts = if split {
+                    submission_parts(&[], [true, false, true, false])
+                } else {
+                    Vec::new()
+                };
                 let mut from = 0;
                 for to in cuts.into_iter().chain([cmds.len()]) {
                     queue.ExecuteCommandLists(&cmds[from..to]);
                     from = to;
                 }
-                queue.Signal(&fence,1).unwrap();
-                fence.SetEventOnCompletion(1,event).unwrap();
-                assert_eq!(WaitForSingleObject(event,10_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+                queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                assert_eq!(
+                    WaitForSingleObject(event, 10_000),
+                    windows::Win32::Foundation::WAIT_OBJECT_0
+                );
                 windows::Win32::Foundation::CloseHandle(event).unwrap();
                 host.device.GetDeviceRemovedReason().unwrap();
                 let messages = host.log_messages();
                 if split {
                     assert_eq!(messages, None);
                     let mut data = std::ptr::null_mut();
-                    back.Map(0,None,Some(&mut data)).unwrap();
-                    assert_eq!(std::slice::from_raw_parts(data.cast::<u32>(),2), &[0x12345678,0xabcdef01]);
-                    back.Unmap(0,None);
+                    back.Map(0, None, Some(&mut data)).unwrap();
+                    assert_eq!(
+                        std::slice::from_raw_parts(data.cast::<u32>(), 2),
+                        &[0x12345678, 0xabcdef01]
+                    );
+                    back.Unmap(0, None);
                 } else {
-                    assert!(messages.is_some_and(|m| m.contains("COPY_DEST") && m.contains("root shader resource")), "the unsplit control must reproduce error 538");
+                    assert!(
+                        messages.is_some_and(
+                            |m| m.contains("COPY_DEST") && m.contains("root shader resource")
+                        ),
+                        "the unsplit control must reproduce error 538"
+                    );
                 }
             }
         }
