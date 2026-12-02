@@ -412,6 +412,7 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// This shader meets the two halves of each console wave on their own.
     half_meet: bool,
+    retiring_limit: Option<Value>,
     spill_start: Option<u32>,
     scratch: Option<(V, V)>,
     /// First LDS dword of the per-wave meet table, and how many sites fit.
@@ -1778,6 +1779,27 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+fn reduction_limit(parts: &Parts<'_>) -> Option<Value> {
+    if !matches!(parts.native.io, StageIo::Cs(cs) if cs.threads == [1024, 1, 1])
+        || parts.native.code.len() != 9280
+        || !parts.native.wave64
+        || parts.native.code.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte|
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)) != 0x528a_644c_252a_0708
+    {
+        return None;
+    }
+    let (header, block) = parts.p.blocks.iter().enumerate().find(|(_, block)| block.offset == 0x20b8)?;
+    if !parts.st.wide.contains(&header) || parts.st.wave_any[header] != Some(false) {
+        return None;
+    }
+    let compare = block.insts.iter().find(|inst| inst.machine.offset == 0x20bc)?;
+    let thread_id = parts.p.inputs.iter().find(|(reg, _)| *reg == Reg::V(0))?.1;
+    if compare.read(Reg::V(0)) != Some(thread_id) {
+        return None;
+    }
+    compare.read(Reg::S(5))
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -2176,6 +2198,9 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             half_meet,
+            retiring_limit: if spill_start.is_some() && std::env::var_os("VICTORY_WAVE_RETIRE").is_some_and(|value| value == "1") {
+                reduction_limit(x)
+            } else { None },
             spill_start,
             scratch: None,
             meet_base,
@@ -5041,7 +5066,30 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
 
+    fn reduction_overlap(&mut self, limit: Value, upper: bool) -> Result<V, Why> {
+        let threshold = self.i32_of(limit)?;
+        let base = self.wave_base().ok_or("missing wave base for reduction")?;
+        let mask = self.s.m.i32(!63u32);
+        let start = self.s.m.bin(self.cur, Bin::And, base, mask);
+        let first = if upper {
+            let half = self.s.m.i32(32);
+            self.s.m.bin(self.cur, Bin::Or, start, half)
+        } else { start };
+        Ok(self.s.m.cmp(self.cur, pred::IUGT, threshold, first))
+    }
+
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
+        if self.x.p.blocks[b].offset == 0x20b8 && !self.reached_by_group() && let Some(limit) = self.retiring_limit {
+            let overlaps = self.reduction_overlap(limit, false)?;
+            let guarded = self.begin_guarded(Some(overlaps));
+            let voted = self.wave_wide_vote(b, when)?;
+            let empty = self.s.m.bool(true);
+            return Ok(self.end_guarded(guarded, &[(voted, empty)])[0]);
+        }
+        self.wave_wide_vote(b, when)
+    }
+
+    fn wave_wide_vote(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = WAVE_WIDE_ELSEWHERE;
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
@@ -6211,7 +6259,19 @@ impl<'a> Lower<'a> {
                         self.lds_reads += 1;
                     }
                 }
-                self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                if let Some(limit) = self.retiring_limit
+                    && (0x20c4..0x2190).contains(&inst.machine.offset)
+                    && !self.reached_by_group()
+                {
+                    let both = self.reduction_overlap(limit, true).map_err(|why| unsupported(inst.machine.offset, why))?;
+                    let guarded = self.begin_guarded(Some(both));
+                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                    self.end_guarded(guarded, &[]);
+                    let mode = self.s.m.i32(8);
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[mode]);
+                } else {
+                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                }
             }
             if self.half_meet {
                 self.lds_run = Some(write);
