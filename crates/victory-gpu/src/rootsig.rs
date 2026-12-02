@@ -16,46 +16,28 @@ pub(crate) enum Param {
     /// `UAV(u<register>)`: a root descriptor.
     Uav(u32),
     /// `DescriptorTable(SRV(t<register>, numDescriptors=count))`.
-    SrvTable {
-        register: u32,
-        count: u32,
-        visibility: D3D12_SHADER_VISIBILITY,
-    },
+    SrvTable { register: u32, count: u32, visibility: D3D12_SHADER_VISIBILITY },
     /// `DescriptorTable(UAV(u<register>, numDescriptors=count))`.
     UavTable { register: u32, count: u32 },
 }
 
 /// The root signature of `params`, without static samplers.
-pub(crate) fn make(
-    device: &ID3D12Device,
-    params: &[Param],
-    what: &str,
-) -> windows::core::Result<ID3D12RootSignature> {
+pub(crate) fn make(device: &ID3D12Device, params: &[Param], what: &str) -> windows::core::Result<ID3D12RootSignature> {
     // The ranges first: the parameters point into them.
     let ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = params
         .iter()
         .map(|p| {
             let (kind, register, count, flags) = match *p {
-                Param::SrvTable {
-                    register, count, ..
-                } => (
+                Param::SrvTable { register, count, .. } => (
                     D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     register,
                     count,
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
                 ),
-                Param::UavTable { register, count } => (
-                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                    register,
-                    count,
-                    D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                ),
-                _ => (
-                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                    0,
-                    0,
-                    D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
-                ),
+                Param::UavTable { register, count } => {
+                    (D3D12_DESCRIPTOR_RANGE_TYPE_UAV, register, count, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE)
+                }
+                _ => (D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE),
             };
             D3D12_DESCRIPTOR_RANGE1 {
                 RangeType: kind,
@@ -74,11 +56,7 @@ pub(crate) fn make(
             Param::Constants { register, count } => D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: register,
-                        RegisterSpace: 0,
-                        Num32BitValues: count,
-                    },
+                    Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, RegisterSpace: 0, Num32BitValues: count },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             },
@@ -96,10 +74,7 @@ pub(crate) fn make(
             Param::SrvTable { .. } | Param::UavTable { .. } => D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                        NumDescriptorRanges: 1,
-                        pDescriptorRanges: range,
-                    },
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
                 },
                 ShaderVisibility: match *p {
                     Param::SrvTable { visibility, .. } => visibility,
@@ -127,17 +102,13 @@ pub(crate) fn make(
     unsafe {
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
             if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
+                let text = std::slice::from_raw_parts(error.GetBufferPointer().cast::<u8>(), error.GetBufferSize());
                 tracing::warn!("{what} root signature: {}", String::from_utf8_lossy(text));
             }
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature(0, bytes)
     }
 }

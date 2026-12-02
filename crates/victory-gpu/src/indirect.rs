@@ -292,9 +292,7 @@ pub(crate) fn amd(device: &ID3D12Device) -> bool {
 
 /// The PCI device id of `device`'s adapter when it is an AMD card.
 pub(crate) fn amd_device(device: &ID3D12Device) -> Option<u32> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
-    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
@@ -311,8 +309,7 @@ pub(crate) fn amd_device(device: &ID3D12Device) -> Option<u32> {
 /// RDNA 2 APUs (Van Gogh, Rembrandt, Raphael, Mendocino). RDNA 3 and later
 /// (Navi 31 is 0x744c, Navi 48 0x7550) are not.
 pub(crate) fn amd_rdna2_or_older(id: u32) -> bool {
-    (id < 0x7440 && !matches!(id, 0x1500..=0x15ff | 0x1900..=0x19ff))
-        || matches!(id, 0x1506 | 0x163f | 0x164e | 0x1681)
+    (id < 0x7440 && !matches!(id, 0x1500..=0x15ff | 0x1900..=0x19ff)) || matches!(id, 0x1506 | 0x163f | 0x164e | 0x1681)
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -328,11 +325,7 @@ fn rest() -> u32 {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let batched = source == batch::SOURCE;
     let root = root_signature(device, batched)?;
-    let source = &format!(
-        "#define WIDEST {}u\n#define REST {}\n{source}",
-        widest(amd(device)),
-        rest()
-    );
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -389,10 +382,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
 /// and the count (t0, t1), the clamped arguments and the budget (u0, u1).
 /// The batched clamp: the four sources and the jobs (t0-t4), then u0, u1.
 /// Flags as a version 1.1 root signature string gets by default.
-fn root_signature(
-    device: &ID3D12Device,
-    batched: bool,
-) -> windows::core::Result<ID3D12RootSignature> {
+fn root_signature(device: &ID3D12Device, batched: bool) -> windows::core::Result<ID3D12RootSignature> {
     let view = |kind: D3D12_ROOT_PARAMETER_TYPE, register: u32| D3D12_ROOT_PARAMETER1 {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -410,29 +400,16 @@ fn root_signature(
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
     let params: Vec<D3D12_ROOT_PARAMETER1> = if batched {
-        (0..5)
-            .map(|t| view(srv, t))
-            .chain([view(uav, 0), view(uav, 1)])
-            .collect()
+        (0..5).map(|t| view(srv, t)).chain([view(uav, 0), view(uav, 1)]).collect()
     } else {
         let constants = D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Constants: D3D12_ROOT_CONSTANTS {
-                    ShaderRegister: 0,
-                    RegisterSpace: 0,
-                    Num32BitValues: 6,
-                },
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 6 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         };
-        vec![
-            constants,
-            view(srv, 0),
-            view(srv, 1),
-            view(uav, 0),
-            view(uav, 1),
-        ]
+        vec![constants, view(srv, 0), view(srv, 1), view(uav, 0), view(uav, 1)]
     };
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
@@ -453,20 +430,13 @@ fn root_signature(
     unsafe {
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
             if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
-                tracing::warn!(
-                    "argument clamp root signature: {}",
-                    String::from_utf8_lossy(text)
-                );
+                let text = std::slice::from_raw_parts(error.GetBufferPointer().cast::<u8>(), error.GetBufferSize());
+                tracing::warn!("argument clamp root signature: {}", String::from_utf8_lossy(text));
             }
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         device.CreateRootSignature(0, bytes)
     }
 }
@@ -552,16 +522,7 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(
-        c,
-        &list.list,
-        (dst, before),
-        budget,
-        src,
-        count,
-        spec,
-        ahead,
-    );
+    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -627,14 +588,7 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [
-        kind,
-        stride,
-        records,
-        args_offset,
-        has_count | (u32::from(ahead) << 1),
-        count_offset,
-    ];
+    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -720,10 +674,7 @@ pub(crate) fn open_batch(
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
-    let others = recent
-        .iter()
-        .filter(|r| r.0 != source.0)
-        .take(batch::SOURCES - 1);
+    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
@@ -743,9 +694,7 @@ pub(crate) fn open_batch(
 /// The batched clamp's root signature and pipeline on `device`, for the
 /// replayer.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn batch_for(
-    device: &ID3D12Device,
-) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
@@ -837,8 +786,7 @@ void main() {
                     factory.EnumAdapters(0).ok()?
                 };
                 let desc = adapter.cast::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
-                let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
-                    || desc.VendorId == 0x1414;
+                let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) || desc.VendorId == 0x1414;
                 if software != is_sw {
                     return None;
                 }
@@ -1043,8 +991,7 @@ void main() {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE)
-            .expect("the card compare must compile on WARP");
+        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -1066,8 +1013,7 @@ void main() {
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
                 let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list
-                    .SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
@@ -1075,17 +1021,14 @@ void main() {
             }
             warp.submit_and_wait();
             // SAFETY: as above.
-            let found = [0, 1, 2]
-                .map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() });
+            let found = [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() });
             if mode == 0 {
                 return found;
             }
             // Above the flag, the hash: as `host::torn` makes it of the bytes.
             for (piece, d) in found.iter().enumerate() {
                 // SAFETY: inside the mapping, which the card has read.
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE)
-                };
+                let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
                 assert_eq!(d >> 1, crate::host::piece_hash(bytes), "piece {piece}");
             }
             found.map(|d| d & 1)
@@ -1124,23 +1067,14 @@ void main() {
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        let other = std::env::var("VICTORY_BENCH_CS")
-            .ok()
-            .map(|f| std::fs::read_to_string(f).unwrap());
-        let source: &'static str =
-            other.map_or(crate::host::CARD_COMPARE, |s| Box::leak(s.into_boxed_str()));
+        let other = std::env::var("VICTORY_BENCH_CS").ok().map(|f| std::fs::read_to_string(f).unwrap());
+        let source: &'static str = other.map_or(crate::host::CARD_COMPARE, |s| Box::leak(s.into_boxed_str()));
         let walked_alone = source.contains("SV_DispatchThreadID");
         let compare = compile_cs(&gpu.device, source).expect("the compare must compile");
         let now = gpu.default_uav(256 << 20);
         let hashes = gpu.default_uav(64 << 10);
         let differs = gpu.default_uav(64 << 10);
-        for (rounds, passes, pieces) in [
-            (80u32, 5u32, 1u32),
-            (80, 5, 5),
-            (80, 5, 64),
-            (80, 5, 500),
-            (1, 1, 4000),
-        ] {
+        for (rounds, passes, pieces) in [(80u32, 5u32, 1u32), (80, 5, 5), (80, 5, 64), (80, 5, 500), (1, 1, 4000)] {
             let mut best = f64::MAX;
             for _ in 0..6 {
                 // SAFETY: our open list, live buffers, the compare's own
@@ -1148,35 +1082,15 @@ void main() {
                 unsafe {
                     gpu.list.SetComputeRootSignature(&compare.root);
                     gpu.list.SetPipelineState(&compare.pso);
-                    gpu.list
-                        .SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
-                    gpu.list
-                        .SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
-                    gpu.list
-                        .SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootShaderResourceView(1, now.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(2, hashes.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(3, differs.GetGPUVirtualAddress());
                     for _ in 0..rounds {
                         for pass in 0..passes {
-                            let first = if pieces * passes < 4096 {
-                                pass * pieces
-                            } else {
-                                0
-                            };
+                            let first = if pieces * passes < 4096 { pass * pieces } else { 0 };
                             let constants = [first, 0u32, 256 << 20, pieces, 0, 1];
-                            gpu.list.SetComputeRoot32BitConstants(
-                                0,
-                                6,
-                                constants.as_ptr().cast(),
-                                0,
-                            );
-                            gpu.list.Dispatch(
-                                if walked_alone {
-                                    pieces.div_ceil(64)
-                                } else {
-                                    pieces
-                                },
-                                1,
-                                1,
-                            );
+                            gpu.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            gpu.list.Dispatch(if walked_alone { pieces.div_ceil(64) } else { pieces }, 1, 1);
                         }
                         gpu.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1194,10 +1108,7 @@ void main() {
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
             let mb = f64::from(rounds * passes * pieces) / 16.0;
-            println!(
-                "{rounds} rounds of {passes} passes of {pieces} pieces: {best:.2} ms ({mb:.0} MB, {:.0} GB/s)",
-                mb / best / 1.024
-            );
+            println!("{rounds} rounds of {passes} passes of {pieces} pieces: {best:.2} ms ({mb:.0} MB, {:.0} GB/s)", mb / best / 1.024);
         }
     }
 
@@ -1208,8 +1119,7 @@ void main() {
     #[test]
     #[ignore]
     fn raw_loads_past_views() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some())
-        else {
+        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
             return;
         };
         const SOURCE: &str = r#"
@@ -1237,13 +1147,12 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
         let (_out, out_ptr, out_gpu) = gpu.shared_buffer(1 << 16);
         // SAFETY: plain heap creation, views of a live buffer.
         let heap: ID3D12DescriptorHeap = unsafe {
-            gpu.device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: 16,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
+            gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 16,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
         }
         .unwrap();
         // SAFETY: as above.
@@ -1251,52 +1160,28 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
             (
                 heap.GetCPUDescriptorHandleForHeapStart().ptr,
                 heap.GetGPUDescriptorHandleForHeapStart(),
-                gpu.device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                    as usize,
+                gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
             )
         };
-        let names = [
-            "raw",
-            "structured 24 at 24",
-            "structured 16",
-            "typed u32",
-            "typed u16",
-            "typed 4 x u32",
-            "constant buffer",
-            "raw, moved to 8",
-        ];
-        let view =
-            |i: usize, format: i32, first: u64, count: u32, stride: u32, raw: bool, null: bool| {
-                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                    Format: DXGI_FORMAT(format),
-                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: first,
-                            NumElements: count,
-                            StructureByteStride: stride,
-                            Flags: if raw {
-                                D3D12_BUFFER_SRV_FLAG_RAW
-                            } else {
-                                D3D12_BUFFER_SRV_FLAG_NONE
-                            },
-                        },
+        let names = ["raw", "structured 24 at 24", "structured 16", "typed u32", "typed u16", "typed 4 x u32", "constant buffer", "raw, moved to 8"];
+        let view = |i: usize, format: i32, first: u64, count: u32, stride: u32, raw: bool, null: bool| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(format),
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: count,
+                        StructureByteStride: stride,
+                        Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
                     },
-                };
-                let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: cpu + i * step,
-                };
-                // SAFETY: a slot of our heap, a live buffer.
-                unsafe {
-                    gpu.device.CreateShaderResourceView(
-                        if null { None } else { Some(&buffer) },
-                        Some(&desc),
-                        at,
-                    )
-                };
+                },
             };
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + i * step };
+            // SAFETY: a slot of our heap, a live buffer.
+            unsafe { gpu.device.CreateShaderResourceView(if null { None } else { Some(&buffer) }, Some(&desc), at) };
+        };
         for base in [0, 8] {
             view(base, 39, 0, 1024, 0, true, false);
             view(base + 1, 0, 1, 170, 24, false, false);
@@ -1330,16 +1215,12 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
                         },
                     },
                 };
-                gpu.device
-                    .CreateShaderResourceView(&buffer, Some(&desc), at);
-                let moved =
-                    crate::descriptor::host::move_raw(at, buffer.GetGPUVirtualAddress(), 4096, 8);
+                gpu.device.CreateShaderResourceView(&buffer, Some(&desc), at);
+                let moved = crate::descriptor::host::move_raw(at, buffer.GetGPUVirtualAddress(), 4096, 8);
                 println!("the raw view was moved: {moved}");
                 gpu.device.CopyDescriptorsSimple(
                     1,
-                    D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: cpu + (base + 7) * step,
-                    },
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (base + 7) * step },
                     at,
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
@@ -1350,25 +1231,11 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
                 SizeInBytes: 4096,
             };
             // SAFETY: a slot of our heap.
-            unsafe {
-                gpu.device.CreateConstantBufferView(
-                    Some(&desc),
-                    D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: cpu + (base + 6) * step,
-                    },
-                )
-            };
+            unsafe { gpu.device.CreateConstantBufferView(Some(&desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (base + 6) * step }) };
         }
-        let table2 = D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: table.ptr + 8 * step as u64,
-        };
+        let table2 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table.ptr + 8 * step as u64 };
         let offsets = [0u32, 4092, 4096, 4104, 8192, 65536, 524_288, (1 << 20) - 4];
-        for mode in [
-            "one load (uniform)",
-            "a load a thread",
-            "constant buffer load",
-            "Constant buffer load a thread",
-        ] {
+        for mode in ["one load (uniform)", "a load a thread", "constant buffer load", "Constant buffer load a thread"] {
             println!("{mode}:");
             for (which, name) in names.iter().enumerate() {
                 // SAFETY: our open list, live buffers.
@@ -1388,14 +1255,9 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
                             _ => 4,
                         };
                         // (A thread's loads end at the offset.)
-                        let first = if step == 4 {
-                            offset.saturating_sub(63 * 4)
-                        } else {
-                            offset
-                        };
+                        let first = if step == 4 { offset.saturating_sub(63 * 4) } else { offset };
                         let constants = [which as u32, first, step, k as u32 * 256];
-                        gpu.list
-                            .SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                        gpu.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                         gpu.list.Dispatch(1, 1, 1);
                     }
                 }
@@ -1404,14 +1266,9 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
                     .iter()
                     .enumerate()
                     .map(|(k, &offset)| {
-                        let thread = if mode.as_bytes()[0] == b'a' {
-                            (offset.min(63 * 4) / 4) as usize
-                        } else {
-                            0
-                        };
+                        let thread = if mode.as_bytes()[0] == b'a' { (offset.min(63 * 4) / 4) as usize } else { 0 };
                         // SAFETY: inside the mapping.
-                        let word =
-                            unsafe { out_ptr.cast::<u32>().add(k * 64 + thread).read_volatile() };
+                        let word = unsafe { out_ptr.cast::<u32>().add(k * 64 + thread).read_volatile() };
                         format!("{offset}: {word:#x}")
                     })
                     .collect();
@@ -1419,9 +1276,7 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
             }
         }
         // SAFETY: a plain query.
-        println!("device: {:?}", unsafe {
-            gpu.device.GetDeviceRemovedReason()
-        });
+        println!("device: {:?}", unsafe { gpu.device.GetDeviceRemovedReason() });
     }
 
     /// Whether the card can read a texture's descriptor half written
@@ -1434,14 +1289,10 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
     #[test]
     #[ignore]
     fn descriptors_written_under_readers() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some())
-        else {
+        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
             return;
         };
-        let seconds = std::env::var("VICTORY_BENCH_S")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(5u64);
+        let seconds = std::env::var("VICTORY_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(5u64);
         const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=1,b0), DescriptorTable(SRV(t0,numDescriptors=2,flags=DESCRIPTORS_VOLATILE)), UAV(u0)"
 cbuffer C : register(b0) { uint odd; }
@@ -1471,10 +1322,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: DXGI_FORMAT(28),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
         // SAFETY: plain creation; each texture in its own half of the heap.
@@ -1484,10 +1332,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 .CreateHeap(
                     &D3D12_HEAP_DESC {
                         SizeInBytes: 64 << 20,
-                        Properties: D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
-                        },
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                         Alignment: 0,
                         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
                     },
@@ -1498,14 +1343,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             let textures = [(0u64, 64u64), (32 << 20, 2048)].map(|(at, size)| {
                 let mut made: Option<ID3D12Resource> = None;
                 gpu.device
-                    .CreatePlacedResource(
-                        &heap,
-                        at,
-                        &texture(size),
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        None,
-                        &mut made,
-                    )
+                    .CreatePlacedResource(&heap, at, &texture(size), D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
                     .unwrap();
                 made.unwrap()
             });
@@ -1537,9 +1375,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 let dst = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(texture),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
-                    },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
                 gpu.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 gpu.list.ResourceBarrier(&[crate::host::transition(
@@ -1553,17 +1389,12 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let view_heap = |visible: bool| -> ID3D12DescriptorHeap {
             // SAFETY: plain heap creation.
             unsafe {
-                gpu.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: 4,
-                        Flags: if visible {
-                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
-                        } else {
-                            D3D12_DESCRIPTOR_HEAP_FLAG_NONE
-                        },
-                        NodeMask: 0,
-                    })
+                gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: if visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE },
+                    NodeMask: 0,
+                })
             }
             .unwrap()
         };
@@ -1573,21 +1404,15 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (
                 shown.GetCPUDescriptorHandleForHeapStart().ptr,
                 kept.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu.device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                    as usize,
+                gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
             )
         };
-        let at = |base: usize, i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: base + i * step,
-        };
+        let at = |base: usize, i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + i * step };
         for (i, texture) in textures.iter().enumerate() {
             // SAFETY: slots of our heaps, live textures.
             unsafe {
-                gpu.device
-                    .CreateShaderResourceView(texture, None, at(from, i));
-                gpu.device
-                    .CreateShaderResourceView(texture, None, at(to, i));
+                gpu.device.CreateShaderResourceView(texture, None, at(from, i));
+                gpu.device.CreateShaderResourceView(texture, None, at(to, i));
             }
         }
         let bytes = |base: usize, i: usize| {
@@ -1595,26 +1420,17 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             let mut out = vec![0u8; step];
             crate::host::read_into((base + i * step) as *const u8, &mut out).then_some(out)
         };
-        println!(
-            "step {step}, the heaps' handles point at {:#x} and {:#x} (shown, kept)",
-            to, from
-        );
+        println!("step {step}, the heaps' handles point at {:#x} and {:#x} (shown, kept)", to, from);
         for i in 0..2 {
             println!("  shown {i}: {:02x?}", bytes(to, i));
             println!("  kept  {i}: {:02x?}", bytes(from, i));
         }
-        let same = bytes(to, 0).is_some()
-            && bytes(to, 0) == bytes(from, 0)
-            && bytes(to, 1) == bytes(from, 1);
+        let same = bytes(to, 0).is_some() && bytes(to, 0) == bytes(from, 0) && bytes(to, 1) == bytes(from, 1);
         println!("the shown heap's memory is the descriptors' own bytes: {same}");
         let images = [bytes(from, 0), bytes(from, 1)];
         // SAFETY: a live heap.
         let table = unsafe { shown.GetGPUDescriptorHandleForHeapStart() };
-        for way in [
-            "view creation",
-            "copies from a CPU heap",
-            "one 32 byte store",
-        ] {
+        for way in ["view creation", "copies from a CPU heap", "one 32 byte store"] {
             if way.starts_with("one") && !(same && step == 32) {
                 continue;
             }
@@ -1634,20 +1450,14 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                             // SAFETY: slots of our heaps, live textures.
                             unsafe {
                                 match way.as_bytes()[0] {
-                                    b'v' => device.CreateShaderResourceView(
-                                        &textures[which],
-                                        None,
-                                        at(to, slot),
-                                    ),
+                                    b'v' => device.CreateShaderResourceView(&textures[which], None, at(to, slot)),
                                     b'c' => device.CopyDescriptorsSimple(
                                         1,
                                         at(to, slot),
                                         at(from, which),
                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                     ),
-                                    _ => {
-                                        store32(to + slot * step, images[which].as_deref().unwrap())
-                                    }
+                                    _ => store32(to + slot * step, images[which].as_deref().unwrap()),
                                 }
                             }
                         }
@@ -1666,8 +1476,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                         gpu.list.SetComputeRootDescriptorTable(1, table);
                         gpu.list.SetComputeRootUnorderedAccessView(2, out_gpu);
                         for _ in 0..8 {
-                            gpu.list
-                                .SetComputeRoot32BitConstants(0, 1, (&raw const odd).cast(), 0);
+                            gpu.list.SetComputeRoot32BitConstants(0, 1, (&raw const odd).cast(), 0);
                             gpu.list.Dispatch(65_535, 1, 1);
                             odd += 1;
                         }
@@ -1677,9 +1486,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             });
             // SAFETY: the mapping, the card is done.
-            let found: Vec<u32> = (0..11)
-                .map(|i| unsafe { out_ptr.cast::<u32>().add(i).read_volatile() })
-                .collect();
+            let found: Vec<u32> = (0..11).map(|i| unsafe { out_ptr.cast::<u32>().add(i).read_volatile() }).collect();
             println!(
                 "{way}: {} writes; groups that saw the small texture {}, the large {}; no size of the two {}, the small size with another texel {}, the large size with another texel {}; the last such: {}x{} texel {}",
                 writes.load(std::sync::atomic::Ordering::Relaxed),
@@ -1693,9 +1500,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 found[10]
             );
             // SAFETY: a plain query.
-            println!("  device: {:?}", unsafe {
-                gpu.device.GetDeviceRemovedReason()
-            });
+            println!("  device: {:?}", unsafe { gpu.device.GetDeviceRemovedReason() });
         }
         drop(heap);
     }
@@ -1727,8 +1532,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     #[ignore]
     fn textures_read_in_another_dimension() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some())
-        else {
+        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
             return;
         };
         const SOURCE: &str = r#"
@@ -1766,10 +1570,7 @@ void main(uint3 t : SV_DispatchThreadID) {
                 .CreateHeap(
                     &D3D12_HEAP_DESC {
                         SizeInBytes: 256 << 20,
-                        Properties: D3D12_HEAP_PROPERTIES {
-                            Type: D3D12_HEAP_TYPE_DEFAULT,
-                            ..Default::default()
-                        },
+                        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                         Alignment: 0,
                         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
                     },
@@ -1785,22 +1586,12 @@ void main(uint3 t : SV_DispatchThreadID) {
                     DepthOrArraySize: 1,
                     MipLevels: 1,
                     Format: DXGI_FORMAT(28),
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     ..Default::default()
                 };
                 let mut made: Option<ID3D12Resource> = None;
                 gpu.device
-                    .CreatePlacedResource(
-                        &heap,
-                        at,
-                        &desc,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        None,
-                        &mut made,
-                    )
+                    .CreatePlacedResource(&heap, at, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
                     .unwrap();
                 made.unwrap()
             };
@@ -1836,9 +1627,7 @@ void main(uint3 t : SV_DispatchThreadID) {
                 let dst = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&texture),
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        SubresourceIndex: 0,
-                    },
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
                 gpu.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 gpu.list.ResourceBarrier(&[crate::host::transition(
@@ -1861,30 +1650,18 @@ void main(uint3 t : SV_DispatchThreadID) {
                     NodeMask: 0,
                 })
                 .unwrap();
-            let step = gpu
-                .device
-                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                as usize;
+            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             for i in 0..4 {
-                let at = D3D12_CPU_DESCRIPTOR_HANDLE {
-                    ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step,
-                };
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
                 // A 2D view of the small texture in every slot.
                 gpu.device.CreateShaderResourceView(&small, None, at);
             }
             heap
         };
-        for (how, name) in [
-            "2D",
-            "array, loaded",
-            "volume, loaded",
-            "array, sampled",
-            "volume, sampled",
-            "cube array",
-            "2D, a level it has not",
-        ]
-        .iter()
-        .enumerate()
+        for (how, name) in
+            ["2D", "array, loaded", "volume, loaded", "array, sampled", "volume, sampled", "cube array", "2D, a level it has not"]
+                .iter()
+                .enumerate()
         {
             for far in [0u32, 1, 7, 63, 1000, 4000] {
                 let (_out, out_ptr, out_gpu) = gpu.shared_buffer(1 << 12);
@@ -1894,34 +1671,19 @@ void main(uint3 t : SV_DispatchThreadID) {
                     gpu.list.SetDescriptorHeaps(&[Some(heap.clone())]);
                     gpu.list.SetComputeRootSignature(&pass.root);
                     gpu.list.SetPipelineState(&pass.pso);
-                    gpu.list.SetComputeRoot32BitConstants(
-                        0,
-                        2,
-                        [how as u32, far].as_ptr().cast(),
-                        0,
-                    );
-                    gpu.list.SetComputeRootDescriptorTable(
-                        1,
-                        heap.GetGPUDescriptorHandleForHeapStart(),
-                    );
+                    gpu.list.SetComputeRoot32BitConstants(0, 2, [how as u32, far].as_ptr().cast(), 0);
+                    gpu.list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
                     gpu.list.SetComputeRootUnorderedAccessView(2, out_gpu);
                     gpu.list.Dispatch(1, 1, 1);
                 }
                 gpu.submit_and_wait();
                 // SAFETY: the mapping, the card is done.
-                let found: Vec<u32> = (0..4)
-                    .map(|i| unsafe { out_ptr.cast::<u32>().add(i).read_volatile() })
-                    .collect();
-                println!(
-                    "{name} at {far}: its own texels {}, zeros {}, others {} (the last {})",
-                    found[0], found[1], found[2], found[3]
-                );
+                let found: Vec<u32> = (0..4).map(|i| unsafe { out_ptr.cast::<u32>().add(i).read_volatile() }).collect();
+                println!("{name} at {far}: its own texels {}, zeros {}, others {} (the last {})", found[0], found[1], found[2], found[3]);
             }
         }
         // SAFETY: a plain query.
-        println!("device: {:?}", unsafe {
-            gpu.device.GetDeviceRemovedReason()
-        });
+        println!("device: {:?}", unsafe { gpu.device.GetDeviceRemovedReason() });
     }
 
     /// Loads far outside their views (ignored: it may lose the device, and
@@ -1932,8 +1694,7 @@ void main(uint3 t : SV_DispatchThreadID) {
     #[test]
     #[ignore]
     fn loads_far_outside_views() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some())
-        else {
+        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
             return;
         };
         const SOURCE: &str = r#"
@@ -1975,10 +1736,7 @@ void main(uint3 t : SV_DispatchThreadID) {
             DepthOrArraySize: 1,
             MipLevels: 7,
             Format: DXGI_FORMAT(28),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
         // SAFETY: plain creation; slots of our heap, live objects.
@@ -1986,10 +1744,7 @@ void main(uint3 t : SV_DispatchThreadID) {
             let mut made: Option<ID3D12Resource> = None;
             gpu.device
                 .CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_DEFAULT,
-                        ..Default::default()
-                    },
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                     D3D12_HEAP_FLAG_NONE,
                     &desc,
                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
@@ -2007,40 +1762,25 @@ void main(uint3 t : SV_DispatchThreadID) {
                     NodeMask: 0,
                 })
                 .unwrap();
-            let step = gpu
-                .device
-                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                as usize;
-            let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step,
-            };
-            for (i, format, count, flags) in [
-                (0, 39, 1024, D3D12_BUFFER_SRV_FLAG_RAW),
-                (1, 2, 256, D3D12_BUFFER_SRV_FLAG_NONE),
-            ] {
+            let step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + i * step };
+            for (i, format, count, flags) in
+                [(0, 39, 1024, D3D12_BUFFER_SRV_FLAG_RAW), (1, 2, 256, D3D12_BUFFER_SRV_FLAG_NONE)]
+            {
                 let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT(format),
                     ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Buffer: D3D12_BUFFER_SRV {
-                            FirstElement: 0,
-                            NumElements: count,
-                            StructureByteStride: 0,
-                            Flags: flags,
-                        },
+                        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: count, StructureByteStride: 0, Flags: flags },
                     },
                 };
-                gpu.device
-                    .CreateShaderResourceView(&buffer, Some(&view), at(i));
+                gpu.device.CreateShaderResourceView(&buffer, Some(&view), at(i));
             }
             gpu.device.CreateShaderResourceView(&texture, None, at(2));
             gpu.device.CreateShaderResourceView(&texture, None, at(3));
             gpu.device.CreateConstantBufferView(
-                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC {
-                    BufferLocation: gpu_at,
-                    SizeInBytes: 4096,
-                }),
+                Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu_at, SizeInBytes: 4096 }),
                 at(4),
             );
             (texture, heap)
@@ -2078,16 +1818,8 @@ void main(uint3 t : SV_DispatchThreadID) {
                         gpu.list.SetDescriptorHeaps(&[Some(heap.clone())]);
                         gpu.list.SetComputeRootSignature(&pass.root);
                         gpu.list.SetPipelineState(&pass.pso);
-                        gpu.list.SetComputeRoot32BitConstants(
-                            0,
-                            4,
-                            [how as u32, far, lane, 0].as_ptr().cast(),
-                            0,
-                        );
-                        gpu.list.SetComputeRootDescriptorTable(
-                            1,
-                            heap.GetGPUDescriptorHandleForHeapStart(),
-                        );
+                        gpu.list.SetComputeRoot32BitConstants(0, 4, [how as u32, far, lane, 0].as_ptr().cast(), 0);
+                        gpu.list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
                         gpu.list.SetComputeRootUnorderedAccessView(2, out_gpu);
                         gpu.list.Dispatch(1, 1, 1);
                         // (Not `submit_and_wait`, which expects to go on.)
@@ -2137,55 +1869,22 @@ void main(uint3 t : SV_DispatchThreadID) {
         if let Ok(way) = std::env::var("VICTORY_BLOCK_WAY") {
             return new_blocks(&way);
         }
-        let times: u32 = std::env::var("VICTORY_BENCH_N")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3);
+        let times: u32 = std::env::var("VICTORY_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
         let seconds = std::env::var("VICTORY_BENCH_S").unwrap_or_else(|_| "30".into());
         // "never": never resident, what must lose the device. "fresh-": no
         // block goes (280 of them, 18 GB), so each has addresses no block had.
-        for way in [
-            "fresh-made",
-            "fresh-waited",
-            "fresh-enqueued",
-            "made",
-            "waited",
-            "enqueued",
-            "never",
-        ] {
+        for way in ["fresh-made", "fresh-waited", "fresh-enqueued", "made", "waited", "enqueued", "never"] {
             let fresh = way.starts_with("fresh-");
-            for n in 0..if way == "never" {
-                1
-            } else if fresh {
-                times * 5
-            } else {
-                times
-            } {
+            for n in 0..if way == "never" { 1 } else if fresh { times * 5 } else { times } {
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "indirect::tests::new_blocks_under_readers",
-                        "--exact",
-                        "--ignored",
-                        "--nocapture",
-                    ])
+                    .args(["indirect::tests::new_blocks_under_readers", "--exact", "--ignored", "--nocapture"])
                     .env("VICTORY_BLOCK_WAY", way)
                     .env("VICTORY_BENCH_S", if fresh { "3" } else { &seconds })
                     .output()
                     .unwrap();
                 let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let said = |what: &str| {
-                    text.lines()
-                        .find(|l| l.contains(what))
-                        .unwrap_or("(nothing said)")
-                        .trim()
-                        .to_owned()
-                };
-                println!(
-                    "{way}, run {n}: {}; {} (exit {:?})",
-                    said("dispatches a"),
-                    said("blocks,"),
-                    out.status.code()
-                );
+                let said = |what: &str| text.lines().find(|l| l.contains(what)).unwrap_or("(nothing said)").trim().to_owned();
+                println!("{way}, run {n}: {}; {} (exit {:?})", said("dispatches a"), said("blocks,"), out.status.code());
             }
         }
     }
@@ -2201,10 +1900,7 @@ void main(uint3 t : SV_DispatchThreadID) {
         };
         const SLOTS: usize = 64;
         const BLOCK: u64 = 64 << 20;
-        let seconds = std::env::var("VICTORY_BENCH_S")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30u64);
+        let seconds = std::env::var("VICTORY_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(30u64);
         const SOURCE: &str = r#"
 #define RS "DescriptorTable(SRV(t0,numDescriptors=64,flags=DESCRIPTORS_VOLATILE|DATA_VOLATILE)), UAV(u0)"
 Texture2D<float4> t[64] : register(t0);
@@ -2223,17 +1919,12 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: plain heap creation.
         let heap = |visible: bool, n: u32| -> ID3D12DescriptorHeap {
             unsafe {
-                gpu.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: n,
-                        Flags: if visible {
-                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
-                        } else {
-                            D3D12_DESCRIPTOR_HEAP_FLAG_NONE
-                        },
-                        NodeMask: 0,
-                    })
+                gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: n,
+                    Flags: if visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE },
+                    NodeMask: 0,
+                })
             }
             .unwrap()
         };
@@ -2243,9 +1934,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (
                 shown.GetCPUDescriptorHandleForHeapStart().ptr,
                 beside.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu.device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                    as usize,
+                gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
             )
         };
         let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2253,27 +1942,16 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Texture2D: D3D12_TEX2D_SRV {
-                    MipLevels: 1,
-                    ..Default::default()
-                },
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
             },
         };
         let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to + i * step };
-        let own = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: from + i * step,
-        };
+        let own = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from + i * step };
         // SAFETY: slots of our heaps.
         unsafe {
-            gpu.device
-                .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), own(0));
+            gpu.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null), own(0));
             for i in 0..SLOTS {
-                gpu.device.CopyDescriptorsSimple(
-                    1,
-                    slot(i),
-                    own(0),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
+                gpu.device.CopyDescriptorsSimple(1, slot(i), own(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
         }
         let (_out, _, out_gpu) = gpu.shared_buffer(1 << 12);
@@ -2282,14 +1960,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let list = |dispatches: u32| -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
             // SAFETY: plain creation and recording.
             unsafe {
-                let allocator: ID3D12CommandAllocator = gpu
-                    .device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .unwrap();
-                let list: ID3D12GraphicsCommandList = gpu
-                    .device
-                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
-                    .unwrap();
+                let allocator: ID3D12CommandAllocator =
+                    gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
                 list.SetDescriptorHeaps(&[Some(shown.clone())]);
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
@@ -2310,8 +1984,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             let began = std::time::Instant::now();
             // SAFETY: a closed list of ours; waited for.
             unsafe {
-                gpu.queue
-                    .ExecuteCommandLists(&[Some(one.1.cast().unwrap())]);
+                gpu.queue.ExecuteCommandLists(&[Some(one.1.cast().unwrap())]);
                 sent += 1;
                 gpu.queue.Signal(&gpu.fence, sent).unwrap();
                 let _ = gpu.fence.SetEventOnCompletion(sent, gpu.event);
@@ -2330,10 +2003,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let stop = AtomicBool::new(false);
         // Blocks; microseconds making a block, the longest; waiting, the longest.
         let counts: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-        let threads: usize = std::env::var("VICTORY_BENCH_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+        let threads: usize = std::env::var("VICTORY_BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
         let started = std::time::Instant::now();
         let lost = std::thread::scope(|scope| {
             for thread in 0..threads {
@@ -2342,12 +2012,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 scope.spawn(move || {
                     // Slots of its own, and a staged view of its own.
                     let mine = SLOTS / threads;
-                    let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: to + (thread * mine + i) * step,
-                    };
-                    let own = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: from + i * step,
-                    };
+                    let slot = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: to + (thread * mine + i) * step };
+                    let own = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: from + i * step };
                     let wait = way != "made";
                     let mut alive: Vec<(ID3D12Heap, ID3D12Resource)> = Vec::new();
                     let mut n = 0u64;
@@ -2356,17 +2022,10 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                         unsafe {
                             let mut block: Option<ID3D12Heap> = None;
                             let flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
-                                | if wait {
-                                    D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
-                                } else {
-                                    D3D12_HEAP_FLAG_NONE
-                                };
+                                | if wait { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE };
                             let heap = D3D12_HEAP_DESC {
                                 SizeInBytes: BLOCK,
-                                Properties: D3D12_HEAP_PROPERTIES {
-                                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                                    ..Default::default()
-                                },
+                                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
                                 Alignment: 0,
                                 Flags: flags,
                             };
@@ -2380,21 +2039,14 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                             let block = block.unwrap();
                             let pageable: ID3D12Pageable = block.cast().unwrap();
                             let began = std::time::Instant::now();
-                            if way == "waited"
-                                && device.MakeResident(&[Some(pageable.clone())]).is_err()
-                            {
+                            if way == "waited" && device.MakeResident(&[Some(pageable.clone())]).is_err() {
                                 break;
                             }
                             if way == "enqueued" {
                                 let device: ID3D12Device3 = device.cast().unwrap();
-                                let paged: ID3D12Fence =
-                                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-                                let asked = device.EnqueueMakeResident(
-                                    D3D12_RESIDENCY_FLAG_NONE,
-                                    &[Some(pageable)],
-                                    &paged,
-                                    1,
-                                );
+                                let paged: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                                let asked =
+                                    device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &paged, 1);
                                 if asked.is_err() {
                                     break;
                                 }
@@ -2412,24 +2064,14 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                                 DepthOrArraySize: 1,
                                 MipLevels: 1,
                                 Format: DXGI_FORMAT(28),
-                                SampleDesc: DXGI_SAMPLE_DESC {
-                                    Count: 1,
-                                    Quality: 0,
-                                },
+                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                                 ..Default::default()
                             };
                             let mut texture: Option<ID3D12Resource> = None;
                             // Somewhere in the block, as the pool's pieces are.
                             let at = (n * 7 % 900) << 16;
                             if device
-                                .CreatePlacedResource(
-                                    &block,
-                                    at,
-                                    &desc,
-                                    D3D12_RESOURCE_STATE_COMMON,
-                                    None,
-                                    &mut texture,
-                                )
+                                .CreatePlacedResource(&block, at, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
                                 .is_err()
                             {
                                 break;
@@ -2437,12 +2079,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                             let texture = texture.unwrap();
                             let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
                             device.CreateShaderResourceView(&texture, None, own(1 + thread));
-                            device.CopyDescriptorsSimple(
-                                1,
-                                slot(n as usize % mine),
-                                own(1 + thread),
-                                kind,
-                            );
+                            device.CopyDescriptorsSimple(1, slot(n as usize % mine), own(1 + thread), kind);
                             alive.push((block, texture));
                             n += 1;
                             counts[0].fetch_add(1, SeqCst);
@@ -2505,11 +2142,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             counts[2],
             counts[3] as f64 / blocks.max(1) as f64,
             counts[4],
-            if lost {
-                format!("LOST: {reason:?}")
-            } else {
-                "the device lives".to_owned()
-            }
+            if lost { format!("LOST: {reason:?}") } else { "the device lives".to_owned() }
         );
         if !lost {
             // SAFETY: waits for what was sent.
@@ -2815,8 +2448,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                warp.list
-                    .CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+                warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
             }
             warp.submit_and_wait();
             // SAFETY: the work is done; mapped buffers.
@@ -2824,36 +2456,18 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 (
                     (budget_ptr as *const u32).read_volatile(),
                     (budget_ptr as *const u32).add(1).read_volatile(),
-                    std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4)
-                        .to_vec(),
+                    std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4).to_vec(),
                 )
             };
             for (i, groups) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(
-                    rec,
-                    [
-                        groups,
-                        u32::from(groups > 0).max(1).min(1),
-                        1,
-                        0xAB00 + i as u32
-                    ],
-                    "filled record {i}, ahead {ahead}"
-                );
+                assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
             let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
             for i in filled.len()..RECORDS as usize {
-                assert_eq!(
-                    out[i * 8..i * 8 + 3],
-                    [0, 0, 0],
-                    "unfilled slot {i} must come out empty"
-                );
-                assert_eq!(
-                    out[i * 8 + 3],
-                    u32::MAX,
-                    "the words after the record are copied as they are"
-                );
+                assert_eq!(out[i * 8..i * 8 + 3], [0, 0, 0], "unfilled slot {i} must come out empty");
+                assert_eq!(out[i * 8 + 3], u32::MAX, "the words after the record are copied as they are");
             }
             assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
             assert_eq!(largest, 519, "and are not counted as asked for");
@@ -2880,16 +2494,12 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         for i in 0..RECORDS as usize {
             let words: [u32; 6] = [
                 // The last is no draw: empty, and free.
-                if i + 1 < RECORDS as usize {
-                    1 << 22
-                } else {
-                    1 << 23
-                }, // IndexCount
-                u32::MAX,        // InstanceCount -> clamps to 16 (cost = 1 << 26)
-                1000 + i as u32, // StartIndexLocation
+                if i + 1 < RECORDS as usize { 1 << 22 } else { 1 << 23 }, // IndexCount
+                u32::MAX,                    // InstanceCount -> clamps to 16 (cost = 1 << 26)
+                1000 + i as u32,             // StartIndexLocation
                 (-200i32 + i as i32) as u32, // BaseVertexLocation
-                5000 + i as u32, // StartInstanceLocation
-                0xCAFE_0000 | (i as u32), // Extra stride word
+                5000 + i as u32,             // StartInstanceLocation
+                0xCAFE_0000 | (i as u32),    // Extra stride word
             ];
             let base = i * (STRIDE as usize);
             for (w, val) in words.into_iter().enumerate() {
@@ -3082,11 +2692,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             return;
         };
         for (i, count) in [100, 0, 50, 100].into_iter().enumerate() {
-            assert_eq!(
-                out[i * 4..i * 4 + 4],
-                [count, count.min(1), 7, 9],
-                "record {i}"
-            );
+            assert_eq!(out[i * 4..i * 4 + 4], [count, count.min(1), 7, 9], "record {i}");
         }
         assert_eq!(left, 50);
     }
@@ -3136,8 +2742,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            warp.list
-                .CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
         }
         warp.submit_and_wait();
         // SAFETY: the work is done; mapped buffers.
@@ -3230,8 +2835,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 list.list.SetComputeRootSignature(&worker.root);
                 list.list.SetPipelineState(&worker.pso);
                 list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
-                list.list
-                    .ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+                list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
             }
             list.close();
             assert_eq!(host.log_messages(), None, "the debug layer found an error");
@@ -3241,10 +2845,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             // The small record comes after the big ones spent the budget:
             // it runs empty, in every round alike (none carries over).
-            assert_eq!(
-                hits, 0,
-                "round {round}: the spent budget empties the record after it"
-            );
+            assert_eq!(hits, 0, "round {round}: the spent budget empties the record after it");
         }
         // A recording with only the small record: the budget is empty
         // again, so it runs.
@@ -3254,8 +2855,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             list.list.SetComputeRootSignature(&worker.root);
             list.list.SetPipelineState(&worker.pso);
             list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
-            list.list
-                .ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+            list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
         }
         list.close();
         assert_eq!(host.log_messages(), None, "the debug layer found an error");
@@ -3299,10 +2899,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         const STRIDE: u32 = 12;
         const STEP: u32 = 32;
         let windows: [&[u32]; 2] = [&[1, 2, 3, 4], &[10, 11, 12, 13]];
-        let sources: Vec<ID3D12Resource> = windows
-            .iter()
-            .map(|g| dispatch_records(&warp, g, STEP))
-            .collect();
+        let sources: Vec<ID3D12Resource> =
+            windows.iter().map(|g| dispatch_records(&warp, g, STEP)).collect();
         let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
         let (_hits_buf, hits_ptr, hits_gpu) = warp.shared_buffer(256);
         let dst_buf = warp.default_uav(u64::from(STEP) * 4);
@@ -3332,8 +2930,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 warp.list.SetPipelineState(&warp.worker.pso);
                 warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
                 for i in 0..groups.len() as u64 {
-                    warp.list
-                        .ExecuteIndirect(&sig, 1, &dst_buf, i * u64::from(STEP), None, 0);
+                    warp.list.ExecuteIndirect(&sig, 1, &dst_buf, i * u64::from(STEP), None, 0);
                 }
             }
         }
@@ -3420,10 +3017,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
                 let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
-                assert_eq!(
-                    list.indirect_state(&scratch),
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-                );
+                assert_eq!(list.indirect_state(&scratch), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3432,8 +3026,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
                     for i in 0..groups.len() as u64 {
                         let at = i * u64::from(STEP);
-                        list.list
-                            .ExecuteIndirect(&signature, 1, &scratch, at, None, 0);
+                        list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0);
                     }
                 }
             }
@@ -3464,9 +3057,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         let mut sig: Option<ID3D12CommandSignature> = None;
         // SAFETY: a valid single-argument command signature description.
         unsafe {
-            device
-                .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
-                .unwrap();
+            device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig).unwrap();
         }
         sig.unwrap()
     }
@@ -3516,58 +3107,26 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(
-                            &pass,
-                            &gpu.list,
-                            (&dst, D3D12_RESOURCE_STATE_COMMON),
-                            budget_gpu,
-                            [src_gpu; 4],
-                            table_gpu,
-                        );
-                        assert_eq!(
-                            batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2),
-                            Some(0)
-                        );
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                        assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
-                        assert!(record_clamp_as(
-                            &gpu.clamp,
-                            &gpu.list,
-                            to,
-                            budget_gpu,
-                            (&src, 0),
-                            None,
-                            (2, 12, 1),
-                            false
-                        ));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false));
                     }
                     gpu.list.SetComputeRootSignature(&worker.root);
                     gpu.list.SetPipelineState(&worker.pso);
-                    gpu.list
-                        .SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
+                    gpu.list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
                     gpu.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
                     gpu.list.ResourceBarrier(&[uav_barrier()]);
-                    gpu.list.ResourceBarrier(&[transition(
-                        &seen,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
+                    gpu.list.ResourceBarrier(&[transition(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     gpu.list.CopyBufferRegion(&back, 0, &seen, 0, size);
                 }
                 gpu.submit_and_wait();
                 // SAFETY: the list has run; mapped words.
                 let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
-                assert_eq!(
-                    [word(0), word(1), word(2)],
-                    [runs, runs - 1, runs - 1],
-                    "asked for {asked}, batched {batched}"
-                );
+                assert_eq!([word(0), word(1), word(2)], [runs, runs - 1, runs - 1], "asked for {asked}, batched {batched}");
                 let wrong = (0..runs as usize).find(|&g| word(4 + g) != 1);
-                assert_eq!(
-                    (wrong, word(4 + runs as usize)),
-                    (None, 0),
-                    "every group once, asked for {asked}"
-                );
+                assert_eq!((wrong, word(4 + runs as usize)), (None, 0), "every group once, asked for {asked}");
             }
         }
     }
@@ -3583,11 +3142,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, [7, 9, 0, 0]) };
         assert_eq!(t.place(7, 64, 10), Some(4096));
         assert_eq!(t.place(9, 64, 10), Some(4096 + u64::from(SLOT)));
-        assert_eq!(
-            t.place(7, 64, 2),
-            Some(4096 + 2 * u64::from(SLOT)),
-            "another kind is another record"
-        );
+        assert_eq!(t.place(7, 64, 2), Some(4096 + 2 * u64::from(SLOT)), "another kind is another record");
         // The same record again: the same place, charged twice.
         assert_eq!(t.place(9, 64, 10), Some(4096 + u64::from(SLOT)));
         assert_eq!(&memory[..4], [3, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]);
@@ -3595,13 +3150,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(memory[8..12], [job(1, 10, 2), 64, 4096 + SLOT, 0]);
         assert_eq!(job(1, 10, 2), 1 | 10 << 4 | 3 << 8 | 2 << 16);
         // Not a copy of the pass, not on 4 bytes, past 32 bits, not a kind.
-        for (id, offset, kind) in [
-            (8, 64, 10),
-            (7, 66, 10),
-            (7, 1 << 32, 10),
-            (7, u64::from(u32::MAX) & !3, 10),
-            (7, 64, 3),
-        ] {
+        for (id, offset, kind) in [(8, 64, 10), (7, 66, 10), (7, 1 << 32, 10), (7, u64::from(u32::MAX) & !3, 10), (7, 64, 3)] {
             assert_eq!(t.place(id, offset, kind), None);
         }
         // Read more often than one job may be charged for: another job.
@@ -3611,16 +3160,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(t.place(7, 64, 10), Some(4096 + 3 * u64::from(SLOT)));
         assert_eq!(t.place(7, 64, 10), Some(4096 + 3 * u64::from(SLOT)));
         for i in 4..u64::from(JOBS) {
-            assert_eq!(
-                t.place(7, 1024 + 16 * i, 0),
-                Some(4096 + i * u64::from(SLOT))
-            );
+            assert_eq!(t.place(7, 1024 + 16 * i, 0), Some(4096 + i * u64::from(SLOT)));
         }
         assert_eq!(t.place(7, 1024, 1), None, "full");
-        assert_eq!(
-            t.place(7, 1024 + 16 * 5, 0),
-            Some(4096 + 5 * u64::from(SLOT))
-        );
+        assert_eq!(t.place(7, 1024 + 16 * 5, 0), Some(4096 + 5 * u64::from(SLOT)));
         assert_eq!((memory[0], memory[TABLE as usize / 4]), (JOBS, 0xffff_ffff));
     }
 
@@ -3632,23 +3175,9 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass =
-            make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
-        let values = [
-            0u32,
-            1,
-            3,
-            100,
-            65_535,
-            65_536,
-            1 << 20,
-            (1 << 23) - 1,
-            1 << 23,
-            1 << 24,
-            (1 << 26) + 1,
-            u32::MAX,
-        ];
+        let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
         // Every kind with many records, in two sources.
         let mut records: Vec<(u32, [u32; 5])> = Vec::new();
         for kind in kinds {
@@ -3681,23 +3210,14 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let stride = words * 4;
             let read = |p: *mut u8| -> Vec<u32> {
                 // SAFETY: the mapping holds more.
-                (0..words as usize)
-                    .map(|w| unsafe { p.cast::<u32>().add(w).read_volatile() })
-                    .collect()
+                (0..words as usize).map(|w| unsafe { p.cast::<u32>().add(w).read_volatile() }).collect()
             };
             let mut seen = Vec::new();
             for batched in [false, true] {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(
-                        &pass,
-                        &warp.list,
-                        (&dst, D3D12_RESOURCE_STATE_COMMON),
-                        budget_gpu,
-                        [src_gpu, other_gpu, src_gpu, src_gpu],
-                        table_gpu,
-                    );
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
@@ -3715,32 +3235,17 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
                 // SAFETY: an open list; the records are readable as arguments.
                 unsafe {
-                    warp.list.ResourceBarrier(&[transition(
-                        &dst,
-                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    )]);
-                    warp.list
-                        .CopyBufferRegion(&back, 0, &dst, 0, u64::from(stride));
-                    warp.list.ResourceBarrier(&[transition(
-                        &dst,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COMMON,
-                    )]);
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(stride));
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 warp.submit_and_wait();
                 // SAFETY: the list has run; mapped words.
-                let budget: Vec<u32> = (0..3)
-                    .map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() })
-                    .collect();
+                let budget: Vec<u32> = (0..3).map(|k| unsafe { budget_ptr.cast::<u32>().add(k).read_volatile() }).collect();
                 seen.push((read(back_ptr), budget));
             }
             // (A mesh record that asks for nothing notes nothing.)
-            assert_eq!(
-                seen[0], seen[1],
-                "record {i} of kind {kind}: {:?}",
-                records[i].1
-            );
+            assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
         }
     }
 
@@ -3751,8 +3256,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let pass =
-            make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
+        let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
         for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
@@ -3761,23 +3265,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(
-                &pass,
-                &warp.list,
-                (&dst, D3D12_RESOURCE_STATE_COMMON),
-                budget_gpu,
-                [src_gpu; 4],
-                table_gpu,
-            );
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
                 for r in 0..records {
                     for (w, word) in [1u32 << 22, 16, 5, 6].into_iter().enumerate() {
-                        src_ptr
-                            .cast::<u32>()
-                            .add(r as usize * 4 + w)
-                            .write_volatile(word);
+                        src_ptr.cast::<u32>().add(r as usize * 4 + w).write_volatile(word);
                     }
                 }
                 batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
@@ -3789,11 +3283,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // SAFETY: an open list; the records are readable as arguments.
             unsafe {
-                warp.list.ResourceBarrier(&[transition(
-                    &dst,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
+                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
             }
             warp.submit_and_wait();
@@ -3801,21 +3291,10 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (spent, out): (u32, Vec<u32>) = unsafe {
                 (
                     budget_ptr.cast::<u32>().read_volatile(),
-                    (0..records as usize)
-                        .map(|r| {
-                            back_ptr
-                                .cast::<u32>()
-                                .add(r * batch::SLOT as usize / 4)
-                                .read_volatile()
-                        })
-                        .collect(),
+                    (0..records as usize).map(|r| back_ptr.cast::<u32>().add(r * batch::SLOT as usize / 4).read_volatile()).collect(),
                 )
             };
-            assert_eq!(
-                out.iter().filter(|&&v| v == 1 << 22).count(),
-                filled,
-                "{times} times {records}: {out:?}"
-            );
+            assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
             // What the records charged, each 2^26 for every execution that
             // reads it: one that does not fit takes the rest only with
@@ -3857,11 +3336,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             for i in 0..16u32 {
                 for (w, word) in [first + i, 1, 1].into_iter().enumerate() {
                     // SAFETY: inside the mapping.
-                    unsafe {
-                        ptr.cast::<u32>()
-                            .add(i as usize * 8 + w)
-                            .write_volatile(word)
-                    };
+                    unsafe { ptr.cast::<u32>().add(i as usize * 8 + w).write_volatile(word) };
                 }
             }
             sources.push(buffer);
@@ -3877,12 +3352,8 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let mut expected = 0;
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
-                let (mut table, scratch) = open_batch(
-                    &list,
-                    (1, &sources[0]),
-                    &[(1, sources[0].clone()), (2, sources[1].clone())],
-                )
-                .unwrap();
+                let (mut table, scratch) =
+                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3893,10 +3364,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 for (id, record) in [(1u64, 3 + k % 4), (2, 5), (1, 0), (2, 5)] {
                     let at = table.place(id, u64::from(record) * 32, 2).unwrap();
                     // SAFETY: as above.
-                    unsafe {
-                        list.list
-                            .ExecuteIndirect(&signature, 1, &scratch, at, None, 0)
-                    };
+                    unsafe { list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0) };
                     expected += record + if id == 1 { 1 } else { 100 };
                 }
             }
@@ -3929,8 +3397,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let budget = gpu.default_uav(256);
         let hits = gpu.default_uav(256);
         // SAFETY: live buffers.
-        let (budget_gpu, hits_gpu) =
-            unsafe { (budget.GetGPUVirtualAddress(), hits.GetGPUVirtualAddress()) };
+        let (budget_gpu, hits_gpu) = unsafe { (budget.GetGPUVirtualAddress(), hits.GetGPUVirtualAddress()) };
         let (_tables, tables_ptr, tables_gpu) = gpu.shared_buffer(batch::TABLE * 2400);
         let dst = gpu.default_uav(4 << 20);
         for run in [0u32, 2355 / 49, 5, 1] {
@@ -3940,37 +3407,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let mut table = batch::Table::default();
                 for i in 0..EXECUTIONS {
                     if run == 0 {
-                        assert!(record_clamp_as(
-                            &gpu.clamp,
-                            &gpu.list,
-                            (&dst, state),
-                            budget_gpu,
-                            (&src, u64::from(i % 2048) * 32),
-                            None,
-                            (2, 12, 1),
-                            false
-                        ));
+                        assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(
-                            &pass,
-                            &gpu.list,
-                            (&dst, state),
-                            budget_gpu,
-                            [src_gpu; 4],
-                            tables_gpu + k,
-                        );
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
                         // SAFETY: the mapped table; the list has not run.
-                        table = unsafe {
-                            batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0])
-                        };
+                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
                     }
                     state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-                    let at = if run == 0 {
-                        0
-                    } else {
-                        table.place(1, u64::from(i % 2048) * 32, 2).unwrap()
-                    };
+                    let at = if run == 0 { 0 } else { table.place(1, u64::from(i % 2048) * 32, 2).unwrap() };
                     // SAFETY: an open list; live buffers.
                     unsafe {
                         if run == 0 || i % run == 0 {
@@ -3985,11 +3430,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 gpu.submit_and_wait();
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
-            let what = if run == 0 {
-                "each clamped on its own".to_owned()
-            } else {
-                format!("a batch every {run}")
-            };
+            let what = if run == 0 { "each clamped on its own".to_owned() } else { format!("a batch every {run}") };
             println!("{EXECUTIONS} indirect dispatches, {what}: {best:.2} ms");
         }
     }
@@ -4128,10 +3569,7 @@ void work() {
             DepthOrArraySize: 1,
             MipLevels: 1,
             Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Flags: flags,
             ..Default::default()
         };
@@ -4162,10 +3600,7 @@ void work() {
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             Flags: flags,
             ..Default::default()
@@ -4180,12 +3615,7 @@ void work() {
         out.unwrap()
     }
 
-    fn heap(
-        device: &ID3D12Device,
-        kind: D3D12_DESCRIPTOR_HEAP_TYPE,
-        count: u32,
-        visible: bool,
-    ) -> ID3D12DescriptorHeap {
+    fn heap(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE, count: u32, visible: bool) -> ID3D12DescriptorHeap {
         let flags = if visible {
             D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE
         } else {
@@ -4204,12 +3634,7 @@ void work() {
         }
     }
 
-    fn pipeline(
-        device: &ID3D12Device,
-        root: &ID3D12RootSignature,
-        vs: &[u8],
-        ps: &[u8],
-    ) -> ID3D12PipelineState {
+    fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, vs: &[u8], ps: &[u8]) -> ID3D12PipelineState {
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -4245,10 +3670,7 @@ void work() {
                 NumRenderTargets: 1,
                 RTVFormats: formats,
                 DSVFormat: DXGI_FORMAT_D32_FLOAT,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
             device.CreateGraphicsPipelineState(&desc).unwrap()
@@ -4272,9 +3694,7 @@ void work() {
                 D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
                 let device = device?;
                 let desc = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-                    .and_then(|factory| {
-                        factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid())
-                    })
+                    .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
                     .ok()?
                     .cast::<IDXGIAdapter1>()
                     .ok()?
@@ -4292,9 +3712,8 @@ void work() {
                         ..Default::default()
                     })
                     .ok()?;
-                let allocator: ID3D12CommandAllocator = device
-                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                    .ok()?;
+                let allocator: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
                 let list: ID3D12GraphicsCommandList = device
                     .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
                     .ok()?;
@@ -4319,15 +3738,7 @@ void work() {
                     .ok()?;
 
                 let size = (WIDTH, HEIGHT);
-                let colour = |state| {
-                    texture(
-                        &device,
-                        size,
-                        DXGI_FORMAT_R8G8B8A8_UNORM,
-                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                        state,
-                    )
-                };
+                let colour = |state| texture(&device, size, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, state);
                 let target = [
                     colour(D3D12_RESOURCE_STATE_RENDER_TARGET),
                     colour(D3D12_RESOURCE_STATE_RENDER_TARGET),
@@ -4376,17 +3787,13 @@ void work() {
 
                 // Target and depth views.
                 let rtvs = heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, false);
-                let rtv_step = device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
-                    as usize;
+                let rtv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
                 let mut targets = [rtvs.GetCPUDescriptorHandleForHeapStart(); 2];
                 targets[1].ptr += rtv_step;
                 device.CreateRenderTargetView(&target[0], None, targets[0]);
                 device.CreateRenderTargetView(&target[1], None, targets[1]);
                 let dsvs = heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, false);
-                let dsv_step = device
-                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
-                    as usize;
+                let dsv_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
                 let depth_written = dsvs.GetCPUDescriptorHandleForHeapStart();
                 let mut depth_tested = depth_written;
                 depth_tested.ptr += dsv_step;
@@ -4410,11 +3817,7 @@ void work() {
                     heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1, true),
                 ];
                 for views in &view_heaps {
-                    device.CreateShaderResourceView(
-                        &image,
-                        None,
-                        views.GetCPUDescriptorHandleForHeapStart(),
-                    );
+                    device.CreateShaderResourceView(&image, None, views.GetCPUDescriptorHandleForHeapStart());
                 }
                 let tables = [
                     view_heaps[0].GetGPUDescriptorHandleForHeapStart(),
@@ -4471,9 +3874,7 @@ void work() {
                 let run: ID3D12CommandList = self.list.cast().unwrap();
                 self.queue.ExecuteCommandLists(&[Some(run)]);
                 self.queue.Signal(&self.fence, self.submitted).unwrap();
-                self.fence
-                    .SetEventOnCompletion(self.submitted, self.event)
-                    .unwrap();
+                self.fence.SetEventOnCompletion(self.submitted, self.event).unwrap();
                 WaitForSingleObject(self.event, INFINITE);
                 self.allocator.Reset().unwrap();
                 self.list.Reset(&self.allocator, None).unwrap();
@@ -4544,11 +3945,7 @@ void work() {
                                 l.ResourceBarrier(&[transition(&self.other, read, target)]);
                             }
                             Between::DepthMove => {
-                                let (from, to) = if odd == 0 {
-                                    (written, tested)
-                                } else {
-                                    (tested, written)
-                                };
+                                let (from, to) = if odd == 0 { (written, tested) } else { (tested, written) };
                                 l.ResourceBarrier(&[transition(&self.depth, from, to)]);
                             }
                             Between::Heaps => {
@@ -4556,12 +3953,7 @@ void work() {
                                 l.SetGraphicsRootDescriptorTable(0, self.tables[odd]);
                             }
                             Between::Targets => {
-                                l.OMSetRenderTargets(
-                                    1,
-                                    Some(&self.targets[odd]),
-                                    false,
-                                    Some(&self.depth_tested),
-                                );
+                                l.OMSetRenderTargets(1, Some(&self.targets[odd]), false, Some(&self.depth_tested));
                             }
                             Between::Compute | Between::ComputeWithWaits => {
                                 let waits = between == Between::ComputeWithWaits;
@@ -4570,10 +3962,7 @@ void work() {
                                 }
                                 l.SetComputeRootSignature(&self.work_root);
                                 l.SetPipelineState(&self.work);
-                                l.SetComputeRootUnorderedAccessView(
-                                    0,
-                                    self.words.GetGPUVirtualAddress(),
-                                );
+                                l.SetComputeRootUnorderedAccessView(0, self.words.GetGPUVirtualAddress());
                                 l.Dispatch(1, 1, 1);
                                 if waits {
                                     l.ResourceBarrier(&[super::uav_barrier()]);
@@ -4595,14 +3984,7 @@ void work() {
                         l.Reset(&self.allocator, None).unwrap();
                     } else {
                         l.EndQuery(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-                        l.ResolveQueryData(
-                            &self.stamps,
-                            D3D12_QUERY_TYPE_TIMESTAMP,
-                            0,
-                            2,
-                            &self.back,
-                            0,
-                        );
+                        l.ResolveQueryData(&self.stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &self.back, 0);
                     }
                 }
             }
@@ -4619,13 +4001,8 @@ void work() {
                 stamps[1].saturating_sub(stamps[0])
             };
             // SAFETY: a plain query of our queue.
-            let frequency = unsafe { self.queue.GetTimestampFrequency() }
-                .unwrap_or(1)
-                .max(1);
-            (
-                ticks as f64 * 1e6 / frequency as f64 / f64::from(drawn.max(1)),
-                recording,
-            )
+            let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1).max(1);
+            (ticks as f64 * 1e6 / frequency as f64 / f64::from(drawn.max(1)), recording)
         }
     }
 
@@ -4636,46 +4013,19 @@ void work() {
             eprintln!("no hardware adapter, or our shaders did not compile; skipped");
             return;
         };
-        eprintln!(
-            "bare command cost on {}: {DRAWS} one-triangle draws into {WIDTH}x{HEIGHT}, three batches each",
-            rig.card
-        );
+        eprintln!("bare command cost on {}: {DRAWS} one-triangle draws into {WIDTH}x{HEIGHT}, three batches each", rig.card);
         // The first batch pays for whatever the driver does at first use.
         rig.batch(Between::Nothing, 1);
         let variants = [
             ("(a) nothing changes between draws", Between::Nothing, 1),
             ("(b) another pipeline every draw", Between::Pipeline, 1),
-            (
-                "(c) a barrier pair on a second texture every draw",
-                Between::BarrierPair,
-                1,
-            ),
-            (
-                "(d) the tested depth texture moved between write and read every draw",
-                Between::DepthMove,
-                1,
-            ),
-            (
-                "(e) another pair of descriptor heaps every draw",
-                Between::Heaps,
-                1,
-            ),
+            ("(c) a barrier pair on a second texture every draw", Between::BarrierPair, 1),
+            ("(d) the tested depth texture moved between write and read every draw", Between::DepthMove, 1),
+            ("(e) another pair of descriptor heaps every draw", Between::Heaps, 1),
             ("(f) another colour target every draw", Between::Targets, 1),
-            (
-                "(g) nothing changes, in 100 lists run one by one",
-                Between::Nothing,
-                100,
-            ),
-            (
-                "(h) a compute pass of ours of one group before every draw",
-                Between::Compute,
-                1,
-            ),
-            (
-                "(i) the same pass between two waits for earlier shader writes",
-                Between::ComputeWithWaits,
-                1,
-            ),
+            ("(g) nothing changes, in 100 lists run one by one", Between::Nothing, 100),
+            ("(h) a compute pass of ours of one group before every draw", Between::Compute, 1),
+            ("(i) the same pass between two waits for earlier shader writes", Between::ComputeWithWaits, 1),
         ];
         let mut least = Vec::new();
         for (name, between, lists) in variants {
@@ -4687,9 +4037,6 @@ void work() {
             );
             least.push(runs[0].0);
         }
-        assert!(
-            least.iter().all(|us| us.is_finite() && *us > 0.0),
-            "the card gave no time for a batch"
-        );
+        assert!(least.iter().all(|us| us.is_finite() && *us > 0.0), "the card gave no time for a batch");
     }
 }

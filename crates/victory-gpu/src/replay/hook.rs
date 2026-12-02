@@ -79,12 +79,7 @@ static NOTED_MADE: Mutex<BTreeSet<(usize, usize)>> = Mutex::new(BTreeSet::new())
 
 /// In place: the copy of the table `at` as it was.
 fn class_orig(at: usize) -> Option<usize> {
-    CLASSES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range((at, 0)..=(at, usize::MAX))
-        .next()
-        .map(|&(_, o)| o)
+    CLASSES.lock().unwrap_or_else(|e| e.into_inner()).range((at, 0)..=(at, usize::MAX)).next().map(|&(_, o)| o)
 }
 
 /// What [`install`] was given for the object, if it was given it (in place,
@@ -128,11 +123,7 @@ unsafe fn write_table(at: usize, entries: &[(usize, usize)]) -> bool {
 
 /// [`install`] in place: the class's own table is changed once, for every
 /// object of it; the object's `state` is kept by its address.
-unsafe fn install_inplace(
-    this: *mut c_void,
-    state: *const c_void,
-    patch: impl FnOnce(&mut [usize; SLOTS]),
-) -> bool {
+unsafe fn install_inplace(this: *mut c_void, state: *const c_void, patch: impl FnOnce(&mut [usize; SLOTS])) -> bool {
     let mut states = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let states = states.get_or_insert_with(HashMap::new);
     if states.contains_key(&(this as usize)) {
@@ -147,10 +138,7 @@ unsafe fn install_inplace(
         unsafe { std::ptr::copy_nonoverlapping(at as *const usize, orig.as_mut_ptr(), have) };
         let mut new = *orig;
         patch(&mut new);
-        let changed: Vec<(usize, usize)> = (0..have)
-            .filter(|&i| new[i] != orig[i])
-            .map(|i| (i, new[i]))
-            .collect();
+        let changed: Vec<(usize, usize)> = (0..have).filter(|&i| new[i] != orig[i]).map(|i| (i, new[i])).collect();
         // The counting entries go on to the method as it was.
         let made = NOTED_MADE.lock().unwrap_or_else(|e| e.into_inner());
         for &(slot, value) in &changed {
@@ -161,16 +149,10 @@ unsafe fn install_inplace(
         drop(made);
         let orig: &'static [usize; SLOTS] = Box::leak(orig);
         // (Known before the table changes: a call may come at once.)
-        CLASSES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((at, orig.as_ptr() as usize));
+        CLASSES.lock().unwrap_or_else(|e| e.into_inner()).insert((at, orig.as_ptr() as usize));
         // SAFETY: the table's entries, of the methods' types.
         if !unsafe { write_table(at, &changed) } {
-            CLASSES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&(at, orig.as_ptr() as usize));
+            CLASSES.lock().unwrap_or_else(|e| e.into_inner()).remove(&(at, orig.as_ptr() as usize));
             return false;
         }
     }
@@ -316,11 +298,7 @@ pub(super) unsafe fn ours(this: *mut c_void) -> bool {
     // SAFETY: the caller's.
     let at = unsafe { table(this) };
     if inplace() {
-        let given = STATES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|s| s.contains_key(&(this as usize)));
+        let given = STATES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains_key(&(this as usize)));
         return given && class_orig(at).is_some();
     }
     MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at)
@@ -435,10 +413,7 @@ unsafe extern "system" fn noted_inplace<const AT: usize>() {
 pub(super) fn noted_entry<const AT: usize>() -> usize {
     if inplace() {
         let entry = noted_inplace::<AT> as *const () as usize;
-        NOTED_MADE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((entry, AT));
+        NOTED_MADE.lock().unwrap_or_else(|e| e.into_inner()).insert((entry, AT));
         return entry;
     }
     noted::<AT> as *const () as usize
@@ -563,14 +538,9 @@ mod tests {
         static STATE: u64 = 1000;
         TEST_INPLACE.set(true);
         // (A table of its own: the class's table is changed for good.)
-        let vtbl: &'static mut Vtbl = Box::leak(Box::new(Vtbl {
-            methods: [add as *const () as usize; 8],
-        }));
+        let vtbl: &'static mut Vtbl = Box::leak(Box::new(Vtbl { methods: [add as *const () as usize; 8] }));
         let mut a = Object { vtbl, value: 100 };
-        let mut b = Object {
-            vtbl: a.vtbl,
-            value: 200,
-        };
+        let mut b = Object { vtbl: a.vtbl, value: 200 };
         // SAFETY: the test's objects; entries of `Add`'s type.
         unsafe {
             let this: *mut c_void = (&raw mut a).cast();
@@ -581,10 +551,7 @@ mod tests {
             };
             let before_table = table(this);
             assert!(install(this, (&raw const STATE).cast(), patch));
-            assert!(
-                !install(this, (&raw const STATE).cast(), patch),
-                "only once"
-            );
+            assert!(!install(this, (&raw const STATE).cast(), patch), "only once");
             // The object keeps the runtime's table pointer; the table changed.
             assert_eq!(table(this), before_table);
             assert_eq!((*a.vtbl).methods[0], double as *const () as usize);
@@ -604,4 +571,5 @@ mod tests {
         }
         TEST_INPLACE.set(false);
     }
+
 }
