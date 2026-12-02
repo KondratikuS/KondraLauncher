@@ -2974,6 +2974,8 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    #[cfg(feature = "diagnostics")]
+    capture_probes: Vec<(ID3D12Resource, String, u64)>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -4663,7 +4665,36 @@ pub(crate) fn walls_trace() -> bool {
 /// ([`late`]) did not, at any stage: the flights' lists were settled
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
+#[cfg(feature = "diagnostics")]
+static CAPTURE_WORK_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    for (buffer, hash, frame) in &list.deferred().capture_probes {
+        let mut mapped = std::ptr::null_mut();
+        let mut invocations = None;
+        unsafe {
+            if buffer.Map(0, None, Some(&mut mapped)).is_ok() && !mapped.is_null() {
+                invocations = Some((*mapped.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>()).CSInvocations);
+                buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+        }
+        static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+        if let Some(invocations) = invocations {
+            if SEEN.get_or_init(Default::default).lock().unwrap_or_else(|err| err.into_inner()).insert(hash.clone()) {
+                tracing::info!(hash, frame, invocations, "capture probe: first completed dispatch");
+            }
+            if invocations != 0 && !CAPTURE_WORK_FOUND.swap(true, Ordering::Relaxed) {
+                tracing::info!(hash, frame, invocations, "capture probe: nonzero GPU work");
+                if let Some(folder) = std::env::var_os("VICTORY_RECORD")
+                    && let Err(err) = std::fs::write(std::path::Path::new(&folder).join("go"), b"gpu work")
+                {
+                    tracing::warn!(%err, "capture trigger write failed");
+                    CAPTURE_WORK_FOUND.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -7928,6 +7959,30 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn begin_capture_probe(&self, hash: &str) -> Option<(ID3D12QueryHeap, ID3D12Resource)> {
+        static TARGETS: OnceLock<Vec<String>> = OnceLock::new();
+        if CAPTURE_WORK_FOUND.load(Ordering::Relaxed) || !TARGETS.get_or_init(|| std::env::var("VICTORY_RECORD_ON_WORK").unwrap_or_default().split(',').filter(|word| word.len()==16).map(str::to_owned).collect()).iter().any(|target| target == hash) { return None; }
+        let host = host()?;
+        let buffer = host.read_back_buffer(size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64)?;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, Count: 1, ..Default::default() }, &mut heap).ok()?; }
+        let heap = heap?;
+        self.keep(&heap);
+        unsafe { self.list.BeginQuery(&heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0); }
+        Some((heap, buffer))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn end_capture_probe(&self, probe: (ID3D12QueryHeap, ID3D12Resource), hash: &str) {
+        let (heap, buffer) = probe;
+        unsafe {
+            self.list.EndQuery(&heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+            self.list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0, 1, &buffer, 0);
+        }
+        self.deferred().capture_probes.push((buffer, hash.to_owned(), crate::frame::current() as u64));
+    }
+
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }

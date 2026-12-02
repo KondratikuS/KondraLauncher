@@ -1711,6 +1711,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_grid(list, p, compute, None)
+    }
+
+    fn bind_grid(&mut self, list: &HostList, p: &HostPipeline, compute: bool, grid: Option<[u32; 3]>) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -2011,6 +2015,26 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_WAVE_SCRATCH {
+                    let Some([width, height, depth]) = grid else {
+                        once!("cannot size wave scratch for an indirect dispatch");
+                        return false;
+                    };
+                    let Some(bytes) = wave_scratch_bytes([width, height, depth]) else {
+                        once!(width, height, depth, "wave scratch exceeds the per-dispatch limit");
+                        return false;
+                    };
+                    let Some(buffer) = crate::host::host().and_then(|host| host.uav_buffer(bytes.max(4))) else { return false };
+                    let Some((rx, ix)) = compute_word(p, victory_shader::emit::USER_GROUPS_X) else { return false };
+                    let Some((ry, iy)) = compute_word(p, victory_shader::emit::USER_GROUPS_Y) else { return false };
+                    list.keep(&buffer);
+                    unsafe {
+                        l.SetComputeRootUnorderedAccessView(param, buffer.GetGPUVirtualAddress());
+                        l.SetComputeRoot32BitConstant(rx, width, ix);
+                        l.SetComputeRoot32BitConstant(ry, height, iy);
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_MEET {
                     if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
                         // SAFETY: an open list; the buffer lives for the process.
@@ -3416,7 +3440,11 @@ impl State {
             return;
         }
         self.march(list, p);
-        if !self.bind(list, p, true) {
+        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
+            .then(|| p.stages.first().and_then(|s| s.translated().threads)).flatten();
+        let threads = [x, y, z];
+        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        if !self.bind_grid(list, p, true, Some([x, y, z])) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_why(format!("dispatch: {} could not bind its resources", p.name));
             // A stage of the structure builder that cannot be bound is a
@@ -3436,11 +3464,6 @@ impl State {
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
-        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
-            .flatten();
-        let threads = [x, y, z];
-        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
@@ -3454,7 +3477,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
         // SAFETY: an open list with everything set.
+        #[cfg(feature = "diagnostics")]
+        let probe = p.stages.first().and_then(|stage| list.begin_capture_probe(&stage.shader.hash));
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(probe) = probe { list.end_capture_probe(probe, &p.stages[0].shader.hash); }
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
             crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
@@ -4840,6 +4867,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
         if !(skip_draws() && kind != DISPATCH) {
+            #[cfg(feature = "diagnostics")]
+            let probe = p.stages.first().filter(|_| kind == DISPATCH).and_then(|stage| list.begin_capture_probe(&stage.shader.hash));
             // SAFETY: as above.
             unsafe {
                 list.list.ExecuteIndirect(
@@ -4851,6 +4880,8 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             };
+            #[cfg(feature = "diagnostics")]
+            if let Some(probe) = probe { list.end_capture_probe(probe, &p.stages[0].shader.hash); }
         }
         if kind == MESH {
             self.mesh_scissor(list, false);
@@ -4895,6 +4926,12 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
+fn wave_scratch_bytes(grid: [u32; 3]) -> Option<u64> {
+    if grid.contains(&0) { return Some(0); }
+    grid.into_iter().try_fold(u64::from(victory_shader::emit::WAVE_SCRATCH_BYTES),
+        |bytes, groups| bytes.checked_mul(u64::from(groups))).filter(|&bytes| bytes <= 1 << 28)
+}
+
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
@@ -4905,6 +4942,15 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
+
+    #[test]
+    fn wave_scratch_checks_grid_before_allocating() {
+        assert_eq!(wave_scratch_bytes([2, 3, 4]), Some(24 * 512));
+        assert_eq!(wave_scratch_bytes([u32::MAX, u32::MAX, 0]), Some(0));
+        assert_eq!(wave_scratch_bytes([512, 1024, 1]), Some(1 << 28));
+        assert_eq!(wave_scratch_bytes([513, 1024, 1]), None);
+        assert_eq!(wave_scratch_bytes([u32::MAX; 3]), None);
+    }
 
     #[test]
     fn threads_are_counted_in_the_programs_groups() {
