@@ -11,6 +11,8 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+#[cfg(windows)]
+pub mod cpus;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -35,6 +37,8 @@ pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
+#[cfg(windows)]
+pub mod xaudio2;
 #[cfg(windows)]
 pub mod xmem;
 pub mod xnetworking;
@@ -62,12 +66,16 @@ pub(crate) fn all() -> Vec<HleModule> {
     #[cfg(windows)]
     all.push(dstorage::module());
     #[cfg(windows)]
+    all.push(cpus::module());
+    #[cfg(windows)]
     all.push(files::module());
     #[cfg(windows)]
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());
+    #[cfg(windows)]
+    all.push(xaudio2::module());
     #[cfg(windows)]
     all.push(xmem::module());
     #[cfg(windows)]

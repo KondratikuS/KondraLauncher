@@ -14,6 +14,138 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
+mod lockstep_tests;
+
+/// Runs a compute shader on the hardware device and returns `uav_dwords` dwords
+/// from UAV 0 when the device supports the requested wave size.
+fn on_the_card_uav(
+    shader: &HostShader,
+    width: u32,
+    constants: [u32; 2],
+    uav_dwords: u32,
+) -> Option<Vec<u32>> {
+    let Ok(host) = Host::new(false) else {
+        eprintln!("No hardware device; skipped GPU readback");
+        return None;
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: options is the output structure for D3D12_OPTIONS1.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        ).expect("wave capabilities");
+    }
+    if !(options.WaveLaneCountMin..=options.WaveLaneCountMax).contains(&width) {
+        eprintln!("Hardware lacks wave{width}; skipped readback");
+        return None;
+    }
+    let (root, pso) = match host.compute_pipeline(shader) {
+        Ok(p) => p,
+        Err(e) => panic!("hardware pipeline refused: {e}"),
+    };
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = constants[d as usize];
+        }
+    }
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(uav_dwords)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+    eprintln!("Hardware wave{width} readback: {uav_dwords} dwords, inputs {constants:?}");
+    Some(out[0].clone())
+}
+
+/// Builds a wave64 compute program with `threads` threads in x:
+/// - `v1 = v0 + 1000` (each thread's payload)
+/// - `v2 = (v0 ^ s0) << 2` (source lane byte address)
+/// - `v3 = 0x5555_5555` (sentinel kept by guarded-off destination lanes)
+/// - Under `v0 < s1` (`guard`, or a `s_cbranch_execz` skip when `branch` is set):
+///   `ds_bpermute_b32 v3, v2, v1 offset:offset`
+/// - Every thread stores `v3` to `uav[v0]`.
+fn bpermute_program(threads: u32, offset: u16, branch: bool) -> NativeProgram {
+    let mut words = vec![
+        0x4A02_00FF,
+        1000, // v_add_nc_u32 v1, 1000, v0
+        0x3A04_0000, // v_xor_b32 v2, s0, v0
+        0x3404_0482, // v_lshlrev_b32 v2, 2, v2
+        0x7E06_02FF,
+        0x5555_5555, // v_mov_b32 v3, 0x5555_5555
+        0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0  (v0 < s1)
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+    ];
+    if branch {
+        words.push(0xBF88_0002); // s_cbranch_execz over the 2-dword ds_bpermute_b32
+    }
+    words.extend_from_slice(&[
+        0xDACC_0000 | u32::from(offset),
+        (3u32 << 24) | (1u32 << 8) | 2u32, // ds_bpermute_b32 v3, v2, v1 offset:offset
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0  (byte offset = v0 * 4)
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 3 << 8 | 4, // buffer_store_dword v3, v4, s[8:11], 0 offen
+    ]);
+    native_of(&words, true, threads)
+}
+
+fn expected_bpermute(threads: u32, offset: u16, xor_mask: u32, active_below: u32) -> Vec<u32> {
+    (0..threads)
+        .map(|t| {
+            if t >= active_below {
+                return 0x5555_5555;
+            }
+            let wave_off = t & !31;
+            let addr = (t ^ xor_mask).wrapping_shl(2).wrapping_add(u32::from(offset));
+            let src_lane = (addr >> 2) & 31;
+            let src_thread = wave_off + src_lane;
+            if src_thread < threads && src_thread < active_below {
+                src_thread + 1000
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn bpermute_reads_active_sources_within_each_half() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (threads, offset, branch) in [(64, 0, false), (64, 128, false), (32, 4, false),
+                                    (17, 0, false), (96, 0, true), (128, 4, true)] {
+        let prog = bpermute_program(threads, offset, branch);
+        let p = ir::build(&prog.code, prog.wave64, prog.vgprs).expect("ir::build");
+        let shader = lowered(&prog, &p, &HashSet::new()).expect("lower");
+        let mut native64 = lowered_on(&prog, &p, &HashSet::new(), 64).expect("native wave64");
+        if let Ok(mut validator) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            validator.validate(&mut native64.dxil).expect("native wave64 DXIL");
+            eprintln!("Validated native wave64 DXIL: {threads} threads, offset {offset}");
+        } else {
+            eprintln!("DXIL validator unavailable; skipped native wave64 validation");
+        }
+        for (width, shader) in [(32, &shader), (64, &native64)] {
+            for (mask, limit) in [(32, threads), (31, threads), (1, threads - 5), (31, 13)] {
+                let Some(got) = on_the_card_uav(shader, width, [mask, limit], threads) else { break };
+                assert_eq!(got, expected_bpermute(threads, offset, mask, limit),
+                           "threads={threads} offset={offset} branch={branch} xor={mask} active<{limit}");
+            }
+        }
+    }
+}
+
 /// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
 /// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
 /// the result to dword 0 of the raw UAV.
@@ -142,80 +274,60 @@ fn lowered_counted(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: Vec::new(),
     })
 }
 
-/// A select by a mask the code holds as a number (`s_cselect_b32` of a root
-/// constant or zero, on a compare) takes the lane's own bit of it, which needs
-/// the console's lane numbers. A program made from pieces gets them; it used
-/// to reach the select with the host's lanes (the debug assertion of
-/// `cross_lane`, and wrong lanes in a release build). A title's program is
-/// decided as it was and is not lowered here: it stops at that assertion.
+/// Native thread coordinates must cover the group exactly once even when
+/// its final host wave has fewer than 32 lanes. Padding detects writes
+/// outside the group as well as holes in the valid range.
 #[test]
-fn a_select_by_a_number_in_a_program_made_from_pieces_has_console_lanes() {
-    let mut native = native_of(
-        &[
-            0xBF06_8001, // s_cmp_eq_u32 s1, 0
-            0x8506_8002, // s_cselect_b32 s6, s2, 0
-            0xD501_0001,
-            0x001A_0702, // v_cndmask_b32 v1, v2, v3, s6
-            0x38 << 26 | 0x1C << 18,
-            0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
-        ],
-        false,
-        32,
-    );
-    native.layout.push(RootParam {
-        root: RootType::Other(crate::native::COMPUTE_PIECES),
-        table_offset_dwords: 0,
-        sgprs: 0,
-        base_register: 0,
-        user_data: 0,
-        slot: u8::MAX,
-    });
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
-}
-
-/// A lane-mask merge that starts from VCC as it was on entry: the edge that skips the write
-/// of VCC is taken only with no lanes left, so the merge ANDs it with an empty EXEC and VCC is
-/// never read for its value. VCC is not set at wave launch, so a program made from pieces
-/// reads it as zero there; a title's program is decided as it was.
-#[test]
-fn vcc_read_on_entry_past_an_empty_exec_reads_as_zero_in_a_program_made_from_pieces() {
-    let mut native = native(&[
-        0x7DAA_0080, // v_cmpx_ne_u32 exec, 0, v0
-        0xBF88_0001, // s_cbranch_execz to the merge
-        0xBEEA_047E, // s_mov_b64 vcc, exec
-        0x878C_7E6A, // s_and_b64 s[12:13], vcc, exec
-        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
-        0xBF88_0002, // s_cbranch_execz past the store
-        0x38 << 26 | 0x1C << 18,
-        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
-    ]);
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let refused = lowered(&native, &p, &HashSet::new()).unwrap_err();
-    assert!(
-        matches!(refused, ShaderError::Unsupported { what: "a hardware SGPR input", .. }),
-        "{refused:?}"
-    );
-    native.layout.push(RootParam {
-        root: RootType::Other(crate::native::COMPUTE_PIECES),
-        table_offset_dwords: 0,
-        sgprs: 0,
-        base_register: 0,
-        user_data: 0,
-        slot: u8::MAX,
-    });
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
+#[ignore = "requires a hardware GPU with 32-lane waves"]
+fn partial_host_waves_cover_every_thread_once() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("hardware GPU required");
+    const GROUPS: u32 = 128;
+    const STRIDE: usize = 128;
+    for shape in [
+        [16, 1, 1], [8, 2, 1], [48, 1, 1], [8, 6, 1], [33, 1, 1], [80, 1, 1], [96, 1, 1],
+    ] {
+        let mut n = native_of(&[
+            0xD765_0002, 0x0001_00C1, // v_mbcnt_lo v2, -1, 0
+            0xD766_0002, 0x0002_04C1, // v_mbcnt_hi v2, -1, v2
+            0xD569_0003, 0x0002_0200, // v_mul_lo v3, s0 (width), v1 (y)
+            0x4A06_0700,              // v_add v3, v0 (x), v3
+            0x7E08_0206,              // v_mov v4, s6 (saved group x)
+            0x3408_0887,              // v_lshlrev v4, 7, v4
+            0x4A08_0903,              // v_add v4, v3, v4
+            0x3408_0882,              // v_lshlrev v4, 2, v4
+            0x4A04_0481,              // v_add v2, 1, v2
+            0xE070_1000, 0x8002_0204, // buffer_store_dword v2, v4, s[8:11], 0 offen
+        ], true, shape.into_iter().product());
+        // Save the system group ID before native_of's table setup uses s5.
+        n.code.splice(0..0, 0xBE86_0305u32.to_le_bytes());
+        n.io = StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (1 << 7) | (1 << 11),
+            threads: shape,
+        });
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("IR");
+        let mut shader = lowered(&n, &p, &HashSet::new()).expect("lower");
+        validator::Validator::load(validator::Validator::default_path().as_deref())
+            .expect("DXIL validator").validate(&mut shader.dxil).expect("valid DXIL");
+        let (root, pso) = host.compute_pipeline(&shader).expect("32-lane pipeline");
+        let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+        ud[0] = shape[0];
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(GROUPS * STRIDE as u32)],
+            samplers: &[], groups: [GROUPS, 1, 1],
+        }).expect("dispatch");
+        let count = shape.into_iter().product::<u32>() as usize;
+        for (group, words) in out[0].chunks_exact(STRIDE).enumerate() {
+            for (thread, &value) in words.iter().enumerate() {
+                let expected = if thread < count { (thread % 64 + 1) as u32 } else { 0 };
+                assert_eq!(value, expected, "shape {shape:?}, group {group}, thread {thread}");
+            }
+        }
     }
 }
 
@@ -355,6 +467,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: Vec::new(),
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -605,13 +718,17 @@ fn a_wave_or_inside(skip: u32, name: &str) {
     assert_eq!(lower::branches_around(&st, &needs), Some(vec![branch]));
     // (taken, past the body, when every lane's bit is clear)
     assert_eq!(st.wave_any[branch], Some(false));
-    // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
-    let wide = HashSet::from([branch]);
-    let st = structure::structure_wide(&p, &wide).expect("structure");
     let inside = match p.blocks[branch].exit {
         ir::Exit::Branch { not_taken, .. } => not_taken,
         _ => unreachable!(),
     };
+    let all = lower::all_lane_blocks(&st).expect("lane regions");
+    assert!(!all[inside], "the per-lane branch body is divergent");
+    // wave-wide, every lane runs the reduction (EXEC stays a guard on what it does there)
+    let wide = HashSet::from([branch]);
+    let st = structure::structure_wide(&p, &wide).expect("structure");
+    let all = lower::all_lane_blocks(&st).expect("lane regions");
+    assert!(all[inside], "a wave-wide branch makes the barrier block uniform");
     assert!(st.guards[inside].iter().any(Option::is_some));
     let shader = lowered(&native, &p, &wide).expect("lower");
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -660,6 +777,11 @@ fn a_wave_or_inside(skip: u32, name: &str) {
 /// Runs `shader` on the hardware device with the root constants `s0`, `s1` and gives dword 0
 /// of the UAV; None (and a line) without a device that takes it.
 fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
+    whole_uav(shader, constants, 1).map(|out| out[0])
+}
+
+/// As [`on_the_card`], and gives the first `dwords` dwords of the UAV.
+fn whole_uav(shader: &HostShader, constants: [u32; 2], dwords: u32) -> Option<Vec<u32>> {
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
         return None;
@@ -680,13 +802,13 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
             &pso,
             &Dispatch {
                 roots: vec![(0, Root::Constants(ud))],
-                views: &[View::RawUav(1)],
+                views: &[View::RawUav(dwords)],
                 samplers: &[],
                 groups: [1, 1, 1],
             },
         )
         .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-    Some(out[0][0])
+    Some(out[0].clone())
 }
 
 /// A 32-lane console wave. A register holds a lane mask on one path (the lanes below s0)
@@ -811,6 +933,1001 @@ fn the_lanes_past_a_count_of_threads_do_not_run() {
     }
 }
 
+/// A wave64 program of 128 threads (two console waves) that leaves early when no lane of its
+/// wave is below s0, as the console's compiler does when the end of the program is too far for
+/// a branch: `s_cbranch_execnz` over a far jump to the end. `extra` are words that go into the
+/// far jump's block before it, and `work_at_end` puts an instruction between the jump's target
+/// and the end of the program. Then the gate: every thread stores 1, or 2 when some lane of its
+/// console wave that is still running has the thread number s1 (the lanes that fail a test).
+fn far_early_out(extra: &[u32], work_at_end: bool) -> NativeProgram {
+    let gate = [
+        0x7D84_0001, // v_cmp_eq_u32 vcc, s1, v0
+        0xBE90_106A, // s_bcnt1_i32_b64 s16, vcc
+        0xBF06_8010, // s_cmp_eq_u32 s16, 0
+        0x8511_8281, // s_cselect_b32 s17, 1, 2
+        0x7E02_0211, // v_mov_b32 v1, s17
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 1 << 8 | 2, // buffer_store_dword v1, v2, s[8:11], 0 offen
+    ];
+    let jump = [
+        0xBE8E_1F00, // s_getpc_b64 s[14:15]
+        0x800E_FF0E,
+        4 * (4 + gate.len() as u32), // s_add_u32 s14, s14, the way to the end
+        0x820F_800F, // s_addc_u32 s15, s15, 0
+        0xBE80_200E, // s_setpc_b64 s[14:15]
+    ];
+    let mut words = vec![
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF89_0000 | (extra.len() + jump.len()) as u32, // s_cbranch_execnz over the jump
+    ];
+    words.extend_from_slice(extra);
+    words.extend_from_slice(&jump);
+    words.extend_from_slice(&gate);
+    if work_at_end {
+        words.push(0x7E06_0281); // v_mov_b32 v3, 1
+    }
+    native_of(&words, true, 128)
+}
+
+fn branches_named(p: &ir::Program, name: &str) -> usize {
+    p.blocks.iter().filter(|b| b.insts.last().is_some_and(|i| i.name() == name)).count()
+}
+
+/// What the gate of [`far_early_out`] stores in each of 128 threads.
+fn gate_expected(below: u32, failing: u32) -> Vec<u32> {
+    (0..128u32)
+        .map(|t| {
+            let some_fail = failing < below && failing / 64 == t / 64;
+            match (t < below, some_fail) {
+                (false, _) => 0,
+                (true, false) => 1,
+                (true, true) => 2,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn a_far_early_out_is_left_out_and_the_gate_counts_the_lanes_of_both_halves() {
+    let native = far_early_out(&[], false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1);
+    lower::take_needs();
+    let kept = lowered(&native, &p, &HashSet::new());
+    assert!(
+        matches!(&kept, Err(ShaderError::Unsupported { what, .. }) if what.ends_with("where not every lane runs")),
+        "{:?}",
+        kept.err()
+    );
+    for (name, form) in [("early-outs", ir::without_early_outs(&p)), ("skips", ir::without_skips(&p, false, false))] {
+        let form = form.unwrap_or_else(|| panic!("without {name}: the far early-out stays"));
+        assert_eq!(branches_named(&form, "s_cbranch_execnz"), 0, "without {name}");
+    }
+    let form = ir::without_early_outs(&p).expect("left out");
+    let shader = lowered(&native, &form, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // (threads below s0 are in bounds; the one thread s1 fails the test) A failing thread of the
+    // upper half gives 2 to the lower half's threads as well, and a failing thread out of
+    // bounds counts for nothing
+    for (below, failing) in [(128u32, 40u32), (128, 100), (128, 63), (40, 50), (40, 10), (33, 32), (1, 0), (0, 5)] {
+        let Some(got) = whole_uav(&shader, [below, failing], 128) else { return };
+        assert_eq!(got, gate_expected(below, failing), "{below} threads in bounds, thread {failing} fails");
+    }
+    eprintln!("ran on the hardware device: the gate's count over both halves of each console wave");
+}
+
+#[test]
+fn a_far_jump_that_does_work_is_not_an_early_out() {
+    // work in the jump's block, and work between the jump's target and the end
+    for (name, native) in [
+        ("work in the jump", far_early_out(&[0xBE94_0385], false)), // s_mov_b32 s20, 5
+        ("work at the target", far_early_out(&[], true)),
+    ] {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1, "{name}");
+        assert!(ir::without_early_outs(&p).is_none(), "{name}");
+        assert!(ir::without_skips(&p, false, false).is_none(), "{name}");
+        assert!(ir::without_skips(&p, true, false).is_none(), "{name}");
+    }
+}
+
+/// `if (t < s0) { park s[20:21]; if (s1 == 0) {..} else {..}; take it back }` and a read of
+/// s[20:21] after the join, as the console's compiler leaves a parked scalar across an inner
+/// branch. `then` is the inner branch's first arm; the second one leaves the parked scalar alone.
+fn parked_across_an_inner_branch(then: u32) -> ir::Program {
+    let body = [
+        0xBE96_0414, // s_mov_b64 s[22:23], s[20:21]
+        0xBF06_8001, // s_cmp_eq_u32 s1, 0
+        0xBF85_0002, // s_cbranch_scc1 to the second arm
+        then,
+        0xBF82_0001, // s_branch to the join
+        0xBE98_0382, // s_mov_b32 s24, 2
+        0xBE94_0416, // s_mov_b64 s[20:21], s[22:23]
+    ];
+    let mut words = vec![
+        0xBE94_0406, // s_mov_b64 s[20:21], s[6:7]
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | body.len() as u32, // s_cbranch_execz past the body
+    ];
+    words.extend_from_slice(&body);
+    words.extend_from_slice(&[
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E02_0214, // v_mov_b32 v1, s20
+    ]);
+    let native = native(&words);
+    ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build")
+}
+
+#[test]
+fn a_skip_whose_parked_scalars_pass_an_inner_branch_unchanged_is_left_out() {
+    let p = parked_across_an_inner_branch(0xBE96_0314); // s_mov_b32 s22, s20
+    assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
+    // (s22 comes back through a phi of the inner join whose two arguments are copies of one
+    // value: only `deep` follows it)
+    assert!(ir::without_skips(&p, false, false).is_none());
+    let deep = ir::without_skips(&p, true, false).expect("left out");
+    assert_eq!(branches_named(&deep, "s_cbranch_execz"), 0);
+}
+
+#[test]
+fn a_skip_whose_parked_scalar_an_inner_branch_changes_is_kept() {
+    let p = parked_across_an_inner_branch(0xBE96_0387); // s_mov_b32 s22, 7
+    assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
+    assert!(ir::without_skips(&p, false, false).is_none());
+    assert!(ir::without_skips(&p, true, false).is_none());
+}
+
+/// `v_writelane_b32 vN, sX, K`.
+fn writelane(n: u32, x: u32, lane: u32) -> Vec<u32> {
+    vec![0xD761_0000 | n, (128 + lane) << 9 | x]
+}
+
+/// `v_readlane_b32 sX, vN, K`.
+fn readlane(x: u32, n: u32, lane: u32) -> Vec<u32> {
+    vec![0xD760_0000 | x, (128 + lane) << 9 | (256 + n)]
+}
+
+fn parked(words: &[Vec<u32>]) -> ir::Program {
+    let native = native(&words.concat());
+    ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build")
+}
+
+fn instructions<'a>(p: &'a ir::Program, name: &str) -> Vec<&'a ir::Inst> {
+    p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == name).collect()
+}
+
+fn regs<T>(of: &[(ir::Reg, T)]) -> Vec<ir::Reg> {
+    of.iter().map(|r| r.0).collect()
+}
+
+#[test]
+fn a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair() {
+    // s[20:21] goes into lanes 4 and 5 of v10 and comes back into s[22:23]; later lane 4
+    // holds s30 for a while: no lane of the two is the pair's alone
+    let p = parked(&[
+        writelane(10, 20, 4),
+        writelane(10, 21, 5),
+        vec![0x7E04_0281], // v_mov_b32 v2, 1
+        readlane(22, 10, 4),
+        readlane(23, 10, 5),
+        writelane(10, 30, 4),
+        readlane(31, 10, 4),
+    ]);
+    let wide = instructions(&p, "s_mov_b64");
+    let [save, restore] = wide[..] else { panic!("one pair save and one pair restore: {} moves", wide.len()) };
+    assert_eq!(regs(&save.reads), [ir::Reg::S(20), ir::Reg::S(21)]);
+    assert_eq!(regs(&restore.writes), [ir::Reg::S(22), ir::Reg::S(23)]);
+    assert_eq!(regs(&restore.reads), regs(&save.writes));
+    // the single scalar has its own lane register, not the pair's
+    let narrow = instructions(&p, "s_mov_b32");
+    let lone_save = narrow.iter().find(|i| regs(&i.reads) == [ir::Reg::S(30)]).expect("the save of s30");
+    let lone_restore = narrow.iter().find(|i| regs(&i.writes) == [ir::Reg::S(31)]).expect("the restore into s31");
+    assert_eq!(regs(&lone_restore.reads), regs(&lone_save.writes));
+    assert!(regs(&lone_save.writes).iter().all(|r| !regs(&save.writes).contains(r)));
+}
+
+#[test]
+fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
+    let cases = [
+        (
+            "a lone restore of the lane",
+            vec![
+                writelane(10, 20, 4),
+                writelane(10, 21, 5),
+                readlane(22, 10, 4),
+                readlane(23, 10, 5),
+                readlane(24, 10, 4),
+            ],
+        ),
+        (
+            "another save of the lane on one path to the restore",
+            vec![
+                writelane(10, 20, 4),
+                writelane(10, 21, 5),
+                vec![0xBF06_8001, 0xBF85_0002], // s_cmp_eq_u32 s1, 0 and s_cbranch_scc1 over the save
+                writelane(10, 30, 4),
+                readlane(22, 10, 4),
+                readlane(23, 10, 5),
+            ],
+        ),
+    ];
+    for (name, words) in cases {
+        let p = parked(&words);
+        assert!(instructions(&p, "s_mov_b64").is_empty(), "{name}");
+        assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
+    }
+}
+
+/// A mask is produced before a wave-wide branch and read as a number inside it.
+/// The store uses a register written in the body before the deferred ballot.
+fn deferred_ballot(outer_branch: bool) -> Result<HostShader, ShaderError> {
+    let body = [
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE90_046A, // s_mov_b64 s[16:17], vcc
+        0x7D88_0001, // v_cmp_gt_u32 vcc, s1, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0005, // s_cbranch_execz to the restore
+        0x4A08_0001, // v_add_nc_u32 v4, s1, v0
+        0x7E06_0210, // v_mov_b32 v3, s16
+        0x4A06_0903, // v_add_nc_u32 v3, v3, v4
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 3 << 8 | 5, // buffer_store_dword v3, v5, s[8:11], 0 offen
+        0xBEFE_040C,                       // s_mov_b64 exec, s[12:13]
+    ];
+    let mut words = Vec::new();
+    if outer_branch {
+        words.extend([
+            0x7D88_0002,                     // v_cmp_gt_u32 vcc, s2, v0
+            0xBE8E_246A,                     // s_and_saveexec_b64 s[14:15], vcc
+            0xBF88_0000 | body.len() as u32, // s_cbranch_execz to the outer restore
+        ]);
+    }
+    words.extend(body);
+    if outer_branch {
+        words.push(0xBEFE_040E); // s_mov_b64 exec, s[14:15]
+    }
+    let native = native_of(&words, true, 128);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let wide = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.insts.iter().any(|i| i.name() == "s_cbranch_execz"))
+        .map(|(b, _)| b)
+        .collect();
+    lower::with_half_meets(|| lowered(&native, &p, &wide))
+}
+
+#[test]
+fn a_mask_ballot_in_a_uniform_predecessor_keeps_its_branch() {
+    let mut shader = deferred_ballot(false).expect("uniform mask definition");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("valid DXIL for the saved mask");
+    }
+}
+
+#[test]
+fn a_deferred_ballot_in_a_wave_only_predecessor_meets_there() {
+    // The meet goes in the closed predecessor: its branch moves to the meet's
+    // continuation (it was replaced before, and the blocks after it went unreached).
+    let mut shader = deferred_ballot(true).expect("a per-wave meet in a closed block");
+    assert_eq!(shader.root_uavs, [super::SLOT_MEET]);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil)
+            .expect("valid DXIL for the deferred exchange");
+    }
+}
+
+/// Every console wave loops wave_id+1 times. Only lanes >= the supplied
+/// cutoff write, and they read the first active lane's value on each visit.
+/// The waves therefore meet different numbers of times in the same group.
+fn independently_looping_waves(threads: u32) -> NativeProgram {
+    let mut words = vec![
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0: output address
+        0x2C0C_0086, // v_lshrrev_b32 v6, 6, v0: console wave id
+        0x7E20_0506, // v_readfirstlane_b32 s16, v6
+        0x8011_8110, // s_add_u32 s17, s16, 1: loop count
+        0xBE92_0380, // s_mov_b32 s18, 0: iteration
+        0xBE93_107E, // s_bcnt1_i32_b64 s19, exec: wave64 lane count
+        0x360E_00BF, // v_and_b32 v7, 63, v0: console lane
+        0x7D86_0E00, // v_cmp_le_u32 vcc, s0, v7
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000, // s_cbranch_execz to restore
+    ];
+    let skip = words.len() - 1;
+    let head = words.len();
+    words.extend([
+        0x4A04_0012, // v_add_nc_u32 v2, s18, v0
+        0x7E28_0502, // v_readfirstlane_b32 s20, v2
+        0x7E04_0214, // v_mov_b32 v2, s20
+        0x4A04_0413, // v_add_nc_u32 v2, s19, v2
+        0xE070_1000, 0x8002_0205, // buffer_store_dword v2, v5, s[8:11]
+        0x8012_8112, // s_add_u32 s18, s18, 1
+        0xBF0A_1112, // s_cmp_lt_u32 s18, s17
+    ]);
+    let back = (head as i32 - (words.len() as i32 + 1)) as i16;
+    words.push(0xBF85_0000 | u32::from(back as u16)); // s_cbranch_scc1
+    words[skip] |= (words.len() - skip - 1) as u32;
+    words.push(0xBEFE_040C); // restore EXEC
+    native_of(&words, true, threads)
+}
+
+fn emit_independently_looping_waves(threads: u32) -> HostShader {
+    let native = independently_looping_waves(threads);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("native IR");
+    let c = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&c).expect("test container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let shader = lower::with_half_meets(|| super::widen(&container, &native, &p, false, false))
+        .map(|(shader, _)| shader);
+    lower::TEST_HOST_WAVE.set(was);
+    shader.expect("independent wave64 control flow")
+}
+
+#[test]
+fn independent_wave_loops_translate_and_validate() {
+    for threads in [128, 256] {
+        let mut shader = emit_independently_looping_waves(threads);
+        validator::Validator::load(None).expect("DXIL validator")
+            .validate(&mut shader.dxil).expect("independent waves validate");
+        assert_eq!(shader.root_uavs, [super::SLOT_MEET]);
+    }
+}
+
+#[test]
+#[ignore = "requires a D3D12 device that executes Wave32"]
+fn independent_wave_loops_preserve_first_active_lane_on_gpu() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    use windows::Win32::Graphics::{Direct3D::*, Direct3D12::*, Dxgi::*};
+    let mut hosts = Vec::new();
+    // SAFETY: read adapter capabilities and create devices; submissions below
+    // use the same checked Dispatch helper as the other GPU tests.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).expect("DXGI factory");
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+            let desc = adapter.GetDesc1().expect("adapter description");
+            if desc.Flags & 2 != 0 { continue; }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() { continue; }
+            let device = device.expect("created device");
+            let mut lanes = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut lanes).cast(),
+                size_of_val(&lanes) as u32).expect("wave capabilities");
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+            if device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(),
+                size_of_val(&sm) as u32).is_err() || sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0
+                || !lanes.WaveOps.as_bool() || lanes.WaveLaneCountMin > 32 || lanes.WaveLaneCountMax < 32 {
+                continue;
+            }
+            hosts.push((desc.VendorId, Host { device }));
+        }
+    }
+    assert!(!hosts.is_empty(), "a hardware Wave32 GPU is required");
+    for (vendor, host) in hosts {
+    let mut comparisons = 0;
+    for threads in [128, 256] {
+        let shader = emit_independently_looping_waves(threads);
+        let (root, pso) = host.compute_pipeline(&shader).expect("wave32 pipeline");
+        for _ in 0..8 {
+            for cutoff in [0, 1, 16, 32, 47, 63, 64] {
+                let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if u.root == RootType::Constants && u.slot == 0 && u.dword == 0 {
+                        ud[u.index as usize] = cutoff;
+                    }
+                }
+                let result = host.dispatch(&root, &pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud)), (1, Root::Uav(1))],
+                    views: &[View::RawUav(threads), View::RawUav(3)],
+                    samplers: &[], groups: [1, 1, 1],
+                }).expect("independent wave dispatch");
+                for (thread, &value) in result[0].iter().enumerate() {
+                    let wave = thread as u32 / 64;
+                    let expected = if thread as u32 % 64 >= cutoff { 64 + wave * 65 + cutoff } else { 0 };
+                    assert_eq!(value, expected, "{threads} threads, cutoff {cutoff}, thread {thread}");
+                    comparisons += 1;
+                }
+                assert!(result[1][0] > 0 || cutoff == 64, "per-wave rendezvous must execute");
+            }
+        }
+    }
+    eprintln!("vendor {vendor:#x}: {comparisons} independent-wave lane comparisons passed");
+    }
+}
+
+#[test]
+fn a_saved_mask_reaches_each_active_lane() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::*;
+
+    let shader = deferred_ballot(false).expect("uniform mask definition");
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 device; 0 lane comparisons");
+        return;
+    };
+    let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the LUID is the selected device's and caps is the OPTIONS1 output.
+    let adapter = unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut caps).cast(),
+                size_of_val(&caps) as u32,
+            )
+            .expect("wave capabilities");
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()))
+            .and_then(|a| a.GetDesc1())
+            .expect("selected adapter")
+            .Description
+    };
+    let name = String::from_utf16_lossy(
+        &adapter[..adapter
+            .iter()
+            .position(|&w| w == 0)
+            .unwrap_or(adapter.len())],
+    );
+    if !caps.WaveOps.as_bool() || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&32) {
+        eprintln!(
+            "{name}: Wave{}..{}, 0 Wave32 lane comparisons",
+            caps.WaveLaneCountMin, caps.WaveLaneCountMax
+        );
+        return;
+    }
+    let (root, pso) = host
+        .compute_pipeline(&shader)
+        .expect("Wave32 compute pipeline");
+    assert_eq!(shader.root_uavs, [super::SLOT_MEET]);
+    assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty());
+    let mut comparisons = 0;
+    for (mask_limit, active_limit) in [(0u32, 0u32), (5, 23), (20, 64), (68, 87), (96, 128)] {
+        let constants = [mask_limit, active_limit];
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+                ud[u.index as usize] = constants[d as usize];
+            }
+        }
+        let output = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud)), (1, Root::Uav(1))],
+                    views: &[View::RawUav(128), View::RawUav(3)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("128-thread dispatch");
+        let expected: Vec<u32> = (0..128)
+            .map(|thread| {
+                let low_lanes = mask_limit.saturating_sub(thread / 64 * 64).min(32);
+                let low_mask = ((1u64 << low_lanes) - 1) as u32;
+                if thread < active_limit {
+                    low_mask.wrapping_add(thread + active_limit)
+                } else {
+                    0
+                }
+            })
+            .collect();
+        assert_eq!(
+            output[1], [0; 3],
+            "all exchanges are in the uniform predecessor"
+        );
+        assert_eq!(
+            output[0], expected,
+            "{name}, mask<{mask_limit}, active<{active_limit}"
+        );
+        comparisons += expected.len();
+    }
+    eprintln!("{name}: {comparisons} Wave32 lane comparisons passed");
+}
+
+const MASK_SCC_CASES: [(u32, u32); 9] = [
+    (0, 0),
+    (1, 0),
+    (32, 31),
+    (32, 32),
+    (48, 7),
+    (48, 37),
+    (48, 49),
+    (64, 63),
+    (64, 64),
+];
+
+/// With two host waves for one console wave, one active lane is enough to set SCC
+/// for all lanes still in EXEC. For example, with 48 active lanes and lane 37
+/// selected, all 48 store 2; with lane 49 selected they all store 1.
+#[derive(Clone, Copy, Debug)]
+enum SccUse {
+    Combined,
+    Branch,
+    Select,
+    StoreOnClear,
+    StoreOnSet,
+}
+
+fn nested_mask_scc(which: SccUse) -> NativeProgram {
+    let choice: &[u32] = match which {
+        SccUse::StoreOnClear => return stores_in_scc_arms(false),
+        SccUse::StoreOnSet => return stores_in_scc_arms(true),
+        SccUse::Combined => &[
+            0x8506_8182, // s_cselect_b32 s6, 2, 1
+            0xBF84_0002, // s_cbranch_scc0 to the value 1
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0xBF82_0001, // s_branch to the store
+            0x7E04_0281, // v_mov_b32 v2, 1
+        ],
+        SccUse::Branch => &[
+            0xBF84_0002, // s_cbranch_scc0 to the value 1
+            0x7E04_0282, // v_mov_b32 v2, 2
+            0xBF82_0001, // s_branch to the store
+            0x7E04_0281, // v_mov_b32 v2, 1
+        ],
+        SccUse::Select => &[
+            0x8506_8182, // s_cselect_b32 s6, 2, 1
+            0x7E04_0206, // v_mov_b32 v2, s6
+        ],
+    };
+    let mut body = vec![
+        0xBF8C_0000, // s_waitcnt 0: wait for the fixture's scalar descriptor load
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | (5 + choice.len() as u32), // s_cbranch_execz to the restore
+        0x7D84_0001, // v_cmp_eq_u32 vcc, s1, v0
+        0x8792_7E6A, // s_and_b64 s[18:19], vcc, exec
+    ];
+    body.extend_from_slice(choice);
+    body.extend_from_slice(&[
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ]);
+    native(&body)
+}
+
+/// Each active lane stores to its own dword in the chosen arm. The address
+/// is set before EXEC narrows, so every inactive lane also has a distinct
+/// in-bounds dword whose initial zero makes an unwanted store observable.
+fn stores_in_scc_arms(on_set: bool) -> NativeProgram {
+    let (branch, fallthrough, taken) = if on_set {
+        (0xbf85_0004, 1, 2) // s_cbranch_scc1
+    } else {
+        (0xbf84_0004, 2, 1) // s_cbranch_scc0
+    };
+    native(&[
+        0xbf8c_0000, // s_waitcnt 0 for the descriptor
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7d88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xbe8c_246a, // s_and_saveexec_b64 s[12:13], vcc
+        0xbf88_000a, // s_cbranch_execz to the restore
+        0x7d84_0001, // v_cmp_eq_u32 vcc, s1, v0
+        0x8792_7e6a, // s_and_b64 s[18:19], vcc, exec
+        branch,
+        0x7e04_0280 | fallthrough, // v_mov_b32 v2, fallthrough
+        0xe070_1000, 0x8002_0201, // buffer_store_dword v2 at v1
+        0xbf82_0003, // s_branch to the restore
+        0x7e04_0280 | taken, // v_mov_b32 v2, taken
+        0xe070_1000, 0x8002_0201, // buffer_store_dword v2 at v1
+        0xbefe_040c, // s_mov_b64 exec, s[12:13]
+    ])
+}
+
+#[test]
+fn both_arms_of_a_wave_wide_scc_branch_keep_their_store_guards() {
+    for on_set in [false, true] {
+        let native = stores_in_scc_arms(on_set);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let form = ir::without_skips(&p, false, false).expect("removable EXEC skip");
+        let st = structure::structure(&form).expect("structure");
+        let mut stores = 0;
+        for (block, guards) in form.blocks.iter().zip(&st.guards) {
+            for (inst, guard) in block.insts.iter().zip(guards) {
+                if inst.name() == "buffer_store_dword" {
+                    stores += 1;
+                    assert!(guard.is_some(), "store at {:#x} lost EXEC", inst.machine.offset);
+                }
+            }
+        }
+        assert_eq!(stores, 2);
+    }
+}
+
+/// The issue's branch-only program (#66) with an EXEC skip that cannot be left out: the
+/// skipped code sets s20, which the code after the join stores. The branch on the mask's
+/// SCC then stands where not every lane runs, in every form.
+fn mask_scc_behind_a_kept_skip() -> NativeProgram {
+    native(&[
+        0xBF8C_0000, // s_waitcnt 0: the descriptor
+        0xBE94_0380, // s_mov_b32 s20, 0
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_000A, // s_cbranch_execz to the restore
+        0x7D84_0001, // v_cmp_eq_u32 vcc, s1, v0
+        0x8792_7E6A, // s_and_b64 s[18:19], vcc, exec
+        0xBE94_0387, // s_mov_b32 s20, 7
+        0xBF84_0002, // s_cbranch_scc0 to the value 1
+        0x7E04_0282, // v_mov_b32 v2, 2
+        0xBF82_0001, // s_branch to the store
+        0x7E04_0281, // v_mov_b32 v2, 1
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x7E06_0214, // v_mov_b32 v3, s20
+        0xE070_1000,
+        0x8002_0301, // buffer_store_dword v3, v1, s[8:11], 0 offen
+    ])
+}
+
+/// A program none of whose forms can take a branch on a mask's SCC wave-wide is translated
+/// with it split per lane (as before #66) instead of being dropped (#80: a dropped dispatch
+/// the title read back as a pointer).
+#[test]
+fn a_wave_wide_scc_branch_no_form_can_take_falls_back_to_the_per_lane_split() {
+    let native = mask_scc_behind_a_kept_skip();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+    assert!(ir::without_skips(&p, false, false).is_none(), "the skip is kept: the code after it reads s20");
+    let st = structure::structure(&p).expect("structure");
+    assert_eq!(st.wave_scc.len(), 1, "the branch on the mask's SCC is the wave's");
+    assert!(structure::with_per_lane(|| structure::structure(&p)).expect("structure").wave_scc.is_empty());
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(&p, &native).expect("io");
+    let c = crate::Container { digest: [0; 16], version: (1, 0), parts: Vec::new() };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let exact = super::emit_forms(&c, &native, &p, &st, &io, &res);
+    let shader = super::emit(&c, &native, &p, &st, &io, &res);
+    lower::TEST_HOST_WAVE.set(was);
+    assert!(
+        matches!(&exact, Err(ShaderError::Unsupported { what, .. }) if *what == lower::WAVE_WIDE_ELSEWHERE),
+        "{:?}",
+        exact.err()
+    );
+    let shader = shader.expect("split per lane, the program translates");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+}
+
+fn emit_nested_mask_scc(native: &NativeProgram, p: &ir::Program) -> HostShader {
+    let st = structure::structure(p).expect("structure");
+    let res = resource::track(p, &native.layout, native.stage, Some(&st)).expect("resources");
+    let io = io::raise(p, native).expect("io");
+    let c = crate::Container {
+        digest: [0; 16],
+        version: (1, 0),
+        parts: Vec::new(),
+    };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let normal = super::emit(&c, native, p, &st, &io, &res);
+    lower::TEST_HOST_WAVE.set(was);
+    normal.expect("the production Wave32 fallback must lower the program")
+}
+
+#[test]
+fn the_mask_scc_in_a_lane_branch_lowers_without_its_exec_skip() {
+    let native = nested_mask_scc(SccUse::Combined);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+    lower::take_needs();
+    let direct = lowered(&native, &p, &HashSet::new());
+    let needs = lower::take_needs();
+    assert!(matches!(
+        direct,
+        Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)
+    ));
+    let st = structure::structure(&p).expect("structure");
+    let enclosing = lower::branches_around(&st, &needs).expect("enclosing lane branch");
+    assert_eq!(enclosing.len(), 1);
+    assert_eq!(
+        p.blocks[enclosing[0]].insts.last().unwrap().name(),
+        "s_cbranch_execz"
+    );
+    let without_skip = ir::without_skips(&p, false, false).expect("removable EXEC skip");
+    lowered(&native, &without_skip, &HashSet::new()).expect("without skips");
+    let shader = emit_nested_mask_scc(&native, &p);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation");
+    }
+}
+
+/// Use VICTORY_WARP=1 to run the same readback on WARP.
+#[test]
+#[ignore = "requires a D3D12 device that executes Wave32"]
+fn both_halves_observe_the_same_mask_scc_on_a_wave32_device() {
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("Wave32 adapter");
+    // SAFETY: the LUID is the one returned by this device, and DXGI fills its adapter description.
+    let desc = unsafe {
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+        };
+        let factory: IDXGIFactory4 =
+            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
+        factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid())
+            .unwrap()
+            .GetDesc1()
+            .unwrap()
+    };
+    let end = desc
+        .Description
+        .iter()
+        .position(|&w| w == 0)
+        .unwrap_or(desc.Description.len());
+    eprintln!(
+        "Wave32 device: {}",
+        String::from_utf16_lossy(&desc.Description[..end])
+    );
+
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+    let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the feature structure is initialized and sized as required by D3D12.
+    unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut caps).cast(),
+                size_of_val(&caps) as u32,
+            )
+            .expect("wave capabilities");
+    }
+    eprintln!(
+        "Wave range: {}..{}",
+        caps.WaveLaneCountMin, caps.WaveLaneCountMax
+    );
+    if !caps.WaveOps.as_bool() || !(caps.WaveLaneCountMin..=caps.WaveLaneCountMax).contains(&32) {
+        eprintln!("0 Wave32 lane comparisons; unsupported on this adapter");
+        return;
+    }
+    let mut total_wrong = 0;
+    for which in [
+        SccUse::Combined, SccUse::Branch, SccUse::Select, SccUse::StoreOnClear, SccUse::StoreOnSet,
+    ] {
+        eprintln!("SCC_VARIANT {which:?}");
+        let native = nested_mask_scc(which);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let shader = emit_nested_mask_scc(&native, &p);
+        let (root, pso) = host.compute_pipeline(&shader).expect("Wave32 pipeline");
+        for (below, selected) in MASK_SCC_CASES {
+            let mut constants = vec![0; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if u.root == RootType::Constants && u.slot == 0 && u.dword < 2 {
+                    constants[u.index as usize] = [below, selected][u.dword as usize];
+                }
+            }
+            let buffers = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(constants))],
+                        views: &[View::RawUav(64)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch and readback");
+            let result = &buffers[0];
+            assert_eq!(result.len(), 64);
+            eprintln!("SCC_WORDS {which:?} {below} {selected} {result:?}");
+            let mut wrong = 0;
+            for (lane, &word) in result.iter().enumerate() {
+                let expected = if lane as u32 >= below {
+                    0
+                } else {
+                    1 + u32::from(selected < below)
+                };
+                if word != expected {
+                    if wrong == 0 {
+                        eprintln!(
+                            "below {below}, selected {selected}: lane {lane} read {word}, expected {expected}"
+                        );
+                    }
+                    wrong += 1;
+                }
+            }
+            eprintln!("below {below}, selected {selected}: {wrong}/64 differences");
+            total_wrong += wrong;
+        }
+    }
+    assert_eq!(total_wrong, 0, "mismatching words in the generated cases");
+}
+
+/// An independent DXC-compiled group-wide OR. Compile the accompanying HLSL with
+/// `dxc -T cs_6_6 -E main -Fo ref.dxil testdata/wave64-mask-scc.hlsl` and set
+/// `SCC_REFERENCE_DXIL` to that file before explicitly running this test.
+#[test]
+#[ignore = "requires a D3D12 device and the compiled SCC_REFERENCE_DXIL"]
+fn independent_hlsl_group_any_scc_oracle() {
+    use windows::Win32::Graphics::Direct3D12::ID3D12RootSignature;
+    let host = Host::new(false).expect("adapter");
+    let code = std::fs::read(std::env::var_os("SCC_REFERENCE_DXIL").unwrap()).unwrap();
+    // SAFETY: our compiled shader embeds its root signature.
+    let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &code) }.unwrap();
+    let pso = host.compute_pipeline_with(&root, &code).unwrap();
+    for (below, selected) in MASK_SCC_CASES {
+        let buffers = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![below, selected])),
+                        (
+                            1,
+                            Root::Table {
+                                sampler: false,
+                                index: 0,
+                            },
+                        ),
+                    ],
+                    views: &[View::RawUav(64)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        let data = &buffers[0];
+        let expected: Vec<u32> = (0..64)
+            .map(|i| {
+                if i >= below {
+                    0
+                } else {
+                    1 + u32::from(selected < below)
+                }
+            })
+            .collect();
+        eprintln!("SCC_WORDS Hlsl {below} {selected} {data:?}");
+        assert_eq!(data, &expected);
+    }
+}
+
+#[test]
+fn scatter_selects_the_highest_active_sender_per_half() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (threads, collide, twice) in [(32, false, false), (64, false, false), (64, true, false), (128, true, true)] {
+        let mut prog = bpermute_program(threads, 0, collide && !twice);
+        let mut code: Vec<u32> = prog.code.chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap())).collect();
+        let distinct_halves = threads == 64 && !collide;
+        if collide || distinct_halves {
+            let addr = code.iter_mut().find(|w| **w == 0x3a04_0000).unwrap();
+            *addr = if distinct_halves {
+                0x2c04_0085 // v_lshrrev_b32 v2, 5, v0: upper half targets slot one
+            } else {
+                0x7e04_0280 // v_mov_b32 v2, 0
+            };
+        }
+        let op = code.iter().position(|&w| w == 0xdacc_0000).unwrap();
+        code[op] = 0xdac8_0000; // ds_permute_b32
+        if twice {
+            // Rotate the first result by one within each half (v2 = v0 << 2).
+            code.splice(op+2..op+2, [0x3404_0082, 0xdac8_0004, (3u32 << 24) | (3 << 8) | 2]);
+        }
+        prog.code = code.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&prog.code, prog.wave64, prog.vgprs).unwrap();
+        for width in [32, 64] {
+            let mut shader = lowered_on(&prog, &p, &HashSet::new(), width).expect("lower scatter");
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut shader.dxil).expect("valid scatter shader");
+            }
+
+            for active in [threads, threads - 5, 1] {
+                let Some(got) = on_the_card_uav(&shader, width, [1, active], threads) else { break };
+                let scatter = |input: &[u32], second: bool| {
+                    let mut out = vec![0x5555_5555; threads as usize];
+                    out[..active as usize].fill(0);
+                    for sender in 0..active {
+                        let address = if second { sender + 1 } else if distinct_halves { sender >> 5 } else if collide { 0 } else { sender ^ 1 };
+                        let dst = (sender & !31) | (address & 31);
+                        if dst < active {
+                            out[dst as usize] = input[sender as usize];
+                        }
+                    }
+                    out
+                };
+                let mut want = scatter(&(1000..1000+threads).collect::<Vec<_>>(), false);
+                if twice { want = scatter(&want, true); }
+                assert_eq!(got, want, "threads={threads} active={active} collide={collide} twice={twice}");
+            }
+        }
+    }
+}
+
+/// A select by a mask the code holds as a number (`s_cselect_b32` of a root
+/// constant or zero, on a compare) takes the lane's own bit of it, which needs
+/// the console's lane numbers. A program made from pieces gets them; it used
+/// to reach the select with the host's lanes (the debug assertion of
+/// `cross_lane`, and wrong lanes in a release build). A title's program is
+/// decided as it was and is not lowered here: it stops at that assertion.
+#[test]
+fn a_select_by_a_number_in_a_program_made_from_pieces_has_console_lanes() {
+    let mut native = native_of(
+        &[
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0x8506_8002, // s_cselect_b32 s6, s2, 0
+            0xD501_0001,
+            0x001A_0702, // v_cndmask_b32 v1, v2, v3, s6
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | 2 << 16 | 1 << 8, // buffer_store_dword v1, off, s[8:11], 0
+        ],
+        false,
+        32,
+    );
+    native.layout.push(RootParam {
+        root: RootType::Other(crate::native::COMPUTE_PIECES),
+        table_offset_dwords: 0,
+        sgprs: 0,
+        base_register: 0,
+        user_data: 0,
+        slot: u8::MAX,
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+/// A lane-mask merge that starts from VCC as it was on entry: the edge that skips the write
+/// of VCC is taken only with no lanes left, so the merge ANDs it with an empty EXEC and VCC is
+/// never read for its value. VCC is not set at wave launch, so a program made from pieces
+/// reads it as zero there; a title's program is decided as it was.
+#[test]
+fn vcc_read_on_entry_past_an_empty_exec_reads_as_zero_in_a_program_made_from_pieces() {
+    let mut native = native(&[
+        0x7DAA_0080, // v_cmpx_ne_u32 exec, 0, v0
+        0xBF88_0001, // s_cbranch_execz to the merge
+        0xBEEA_047E, // s_mov_b64 vcc, exec
+        0x878C_7E6A, // s_and_b64 s[12:13], vcc, exec
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0xBF88_0002, // s_cbranch_execz past the store
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let refused = lowered(&native, &p, &HashSet::new()).unwrap_err();
+    assert!(
+        matches!(refused, ShaderError::Unsupported { what: "a hardware SGPR input", .. }),
+        "{refused:?}"
+    );
+    native.layout.push(RootParam {
+        root: RootType::Other(crate::native::COMPUTE_PIECES),
+        table_offset_dwords: 0,
+        sgprs: 0,
+        base_register: 0,
+        user_data: 0,
+        slot: u8::MAX,
+    });
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
 /// The wave size a lowering of `native` at a host of 32-lane waves asks for, and the shader.
 fn lowered_with_wave(
     native: &NativeProgram,
@@ -844,168 +1961,9 @@ fn lowered_with_wave(
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: Vec::new(),
     };
     (lowered.wave_size, shader)
-}
-
-/// Two console waves in a group of 128 threads, each run as two host waves of 32. Lane t goes
-/// round a per-lane loop (t >> 4) + 1 times: it writes its sum to LDS and adds that of lane
-/// t ^ 63 (in the other host wave of its console wave) with no barrier between, as one console
-/// wave may; after the loop every lane adds lane 63's sum (`v_readlane_b32`). The loop's back
-/// edge is taken as the console takes it, by each console wave as a whole, and the two console
-/// waves go round 4 and 8 times: their host waves meet per console wave
-/// ([`lower::with_pair_meetings`]). A group barrier in the loop would wait for the threads of
-/// the console wave that left it (`CS_DefragHeap_ComputeRelocations`, groups of 128, whose
-/// console waves walk a heap each its own way).
-#[test]
-fn console_waves_of_one_group_meet_on_their_own_in_loops_of_their_own() {
-    let words = [
-        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: this lane's LDS dword
-        0x3A06_00BF, // v_xor_b32 v3, 63, v0
-        0x3406_0682, // v_lshlrev_b32 v3, 2, v3: the partner lane's (other half, same wave)
-        0x4A04_0000, // v_add_nc_u32 v2, s0, v0: the sum starts at s0 + t
-        0x2C0E_0084, // v_lshrrev_b32 v7, 4, v0
-        0x4A0E_0E81, // v_add_nc_u32 v7, 1, v7: rounds (t >> 4) + 1
-        0x7E0A_0280, // v_mov_b32 v5, 0
-        0xBE8E_047E, // s_mov_b64 s[14:15], exec
-        0xD834_0000,
-        0x0000_0201, // loop: ds_write_b32 v1, v2
-        0xD8D8_0000,
-        0x0400_0003, // ds_read_b32 v4, v3
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x4A04_0902, // v_add_nc_u32 v2, v2, v4
-        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
-        0x7DA8_0B07, // v_cmpx_gt_u32 exec, v7, v5: the lanes with rounds left
-        0xBF89_FFF7, // s_cbranch_execnz loop
-        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
-        0xD760_0007,
-        0x0001_7F02, // v_readlane_b32 s7, v2, 63
-        0x4A04_0407, // v_add_nc_u32 v2, s7, v2
-        0xE070_1000,
-        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
-    ];
-    let mut native = native_of(&words, true, 128);
-    if let StageIo::Cs(cs) = &mut native.io {
-        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
-    }
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let back = (0..p.blocks.len())
-        .find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz"))
-        .expect("the back edge");
-    // per lane, the loop's LDS write and read stand where not every lane runs: still 64 lanes,
-    // and the lowering names the loop
-    lower::take_needs();
-    let (wave, _) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &HashSet::new()));
-    assert_eq!(wave, Some(64));
-    let needs = lower::take_needs();
-    let st = structure::structure(&p).expect("structure");
-    assert_eq!(lower::with_pair_meetings(|| lower::branches_around(&st, &needs)), Some(vec![back]));
-    // the back edge taken per console wave: waves of 32, meeting per console wave
-    let wide = HashSet::from([back]);
-    let (wave, shader) = lower::with_pair_meetings(|| lowered_with_wave(&native, &p, &wide));
-    assert_eq!(wave, Some(32));
-    assert!(lower::take_needs().is_empty());
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
-    // the console: each wave's lanes in step, writes before reads
-    let console = |s0: u32| {
-        let mut out = [0u32; 128];
-        let mut lds = [0u32; 128];
-        for w in 0..2u32 {
-            let lanes = 64 * w..64 * w + 64;
-            let mut sum: Vec<u32> = lanes.clone().map(|t| s0.wrapping_add(t)).collect();
-            for round in 0..8 {
-                let on: Vec<u32> = lanes.clone().filter(|t| round < (t >> 4) + 1).collect();
-                if on.is_empty() {
-                    break;
-                }
-                for &t in &on {
-                    lds[t as usize] = sum[(t - 64 * w) as usize];
-                }
-                for &t in &on {
-                    let k = (t - 64 * w) as usize;
-                    sum[k] = sum[k].wrapping_add(lds[(t ^ 63) as usize]);
-                }
-            }
-            let last = sum[63];
-            for t in lanes {
-                out[t as usize] = sum[(t - 64 * w) as usize].wrapping_add(last);
-            }
-        }
-        out
-    };
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
-        return;
-    };
-    let (root, pso) = match host.compute_pipeline(&shader) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("the hardware device does not take this program: {e}; not run");
-            return;
-        }
-    };
-    for s0 in [0u32, 1000, 0xFFFF_FF00] {
-        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-        for u in &shader.user_data {
-            if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
-                ud[u.index as usize] = s0;
-            }
-        }
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
-                    views: &[View::RawUav(128)],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
-        let want = console(s0);
-        assert_eq!(&out[0][..128], &want[..], "s0 = {s0:#x}");
-    }
-    eprintln!("ran on the hardware device: both console waves' loops, as the console runs them");
-}
-
-/// Which LDS accesses need the host waves of their console wave to meet
-/// ([`lower::LdsOrder`]): before a barrier a lane writes its dword and reads it back (the
-/// order counts); after it the lanes read and add with atomics only (it does not: a read
-/// there may see another lane's atomic, so it is not taken as alike in every lane).
-#[test]
-fn lds_accesses_after_the_last_plain_write_need_no_meeting() {
-    let words = [
-        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
-        0xD834_0000,
-        0x0000_0001, // ds_write_b32 v1, v0
-        0xD8D8_0000,
-        0x0400_0001, // ds_read_b32 v4, v1
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0xBF8A_0000, // s_barrier
-        0xD8D8_0000,
-        0x0500_0001, // ds_read_b32 v5, v1
-        0xD800_0000,
-        0x0000_0001, // ds_add_u32 v1, v0
-    ];
-    let mut native = native_of(&words, true, 128);
-    if let StageIo::Cs(cs) = &mut native.io {
-        cs.rsrc2 |= 1 << 15;
-    }
-    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let st = structure::structure(&p).expect("structure");
-    let order = lower::lds_order(&p, &st);
-    let name = |&(b, i): &(usize, usize)| (p.blocks[b].insts[i].name(), p.blocks[b].insts[i].machine.offset);
-    let mut unordered: Vec<_> = order.unordered.iter().map(name).collect();
-    unordered.sort_unstable_by_key(|x| x.1);
-    let unstable: Vec<_> = order.unstable.iter().map(name).collect();
-    assert_eq!(unordered.iter().map(|x| x.0).collect::<Vec<_>>(), ["ds_read_b32", "ds_add_u32"]);
-    assert_eq!(unstable.iter().map(|x| x.0).collect::<Vec<_>>(), ["ds_read_b32"]);
-    assert!(unordered[0].1 > 0x10, "the read after the barrier");
 }
 
 /// 64 threads, one console wave, 512 bytes of LDS; the threads from s0 up are live. Thread 0,

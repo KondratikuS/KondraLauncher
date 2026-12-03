@@ -71,9 +71,7 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// A reference more to `this` only while it still has one: `false` if it is
-/// being released (its count reached 0). For [`crate::resource::alias_of`]
-/// (tnv 74d6f240, after fx #1336).
+/// Increments the reference count only if the object still has live references.
 pub(crate) fn add_ref_alive(this: This) -> bool {
     // SAFETY: `this` is one of our objects, not freed yet.
     let refs = &unsafe { &*this }.refs;

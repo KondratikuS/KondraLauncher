@@ -211,6 +211,23 @@ pub(crate) fn is_ours(this: This) -> bool {
         && usize::from_ne_bytes(table) == FUNCTIONS.0.as_ptr() as usize
 }
 
+/// The serialized form of root signature `this`, if `this` is one of ours
+/// (a word the title passed: checked before it is read as one).
+#[cfg(windows)]
+pub(crate) fn blob_of(this: This) -> Option<Vec<u8>> {
+    if this.is_null() {
+        return None;
+    }
+    let mut table = [0u8; 8];
+    if !crate::host::read_into(this.cast(), &mut table)
+        || usize::from_le_bytes(table) != FUNCTIONS.0.as_ptr() as usize
+    {
+        return None;
+    }
+    // SAFETY: an object with our table is a `RootSignature` of ours.
+    Some(unsafe { &*this.cast::<RootSignature>() }.blob.clone())
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
     object::answer(ROOT_SIGNATURE, iid, found, out)
@@ -257,6 +274,18 @@ mod tests {
 
     /// The host's structures, field for field (64-bit layout).
     #[cfg(target_pointer_width = "64")]
+    /// A root signature of ours gives its blob; another word gives none.
+    #[cfg(windows)]
+    #[test]
+    fn a_root_signature_word_gives_its_blob() {
+        let root = created(&ROOT_SIGNATURE_IIDS[0]);
+        assert_eq!(blob_of(root).as_deref(), Some(&BLOB[..]));
+        let other = [0u64; 4];
+        assert_eq!(blob_of(other.as_ptr().cast()), None);
+        assert_eq!(blob_of(std::ptr::null()), None);
+        release(root);
+    }
+
     #[test]
     fn descriptions_keep_the_pc_layout() {
         assert_eq!(std::mem::size_of::<Desc>(), 40);

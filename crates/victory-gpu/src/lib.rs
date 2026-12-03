@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(all(test, windows, feature = "agility-sdk"))]
+mod agility_tests;
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
@@ -46,6 +48,14 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod port;
+#[cfg(windows)]
+mod port_cbv;
+#[cfg(windows)]
+mod port_journal;
+#[cfg(windows)]
+mod port_rt;
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;
@@ -64,6 +74,9 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod rootsig;
+mod fetchmem;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
@@ -98,6 +111,12 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use host::log_defrag_counters;
+
+/// No host, no defrag: nothing to log.
+#[cfg(not(windows))]
+pub fn log_defrag_counters() {}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -111,6 +130,11 @@ pub fn switched(switch: &str) -> Option<bool> {
 pub fn frame_phase() -> u32 {
     copystat::phase()
 }
+
+/// Frames the title has begun (its frame waits that ended), for logs.
+pub fn frames_begun() -> u64 {
+    frame::current()
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
@@ -118,7 +142,7 @@ pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
-    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
+    title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written, title_placeholder_reserved,
     writing as kernel_will_write,
 };
 // (`VICTORY_SOFT_VIEWS`) Views of the page-mapping copies kept in the runtime's books alone.

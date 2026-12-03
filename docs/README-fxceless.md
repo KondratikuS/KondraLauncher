@@ -200,7 +200,7 @@ What each part does today and what it still needs:
 | Runtime services | One signed-in offline user, licences, packages, saves that survive a kill at any step, text entry dialog | Speech is silent; the dialog and relaunch are untested live |
 | Network | Offline by design: the title cannot reach the network | – |
 | Files and streaming | Archives and streamed data read, zlib and BCPack decoded in parallel | Loading is limited by writes into title memory |
-| Input | XInput pads, keyboard, keyboard stand-in pad | Trigger rumble |
+| Input | XInput pads, DualSense (USB and Bluetooth), keyboard, keyboard stand-in pad | Trigger rumble |
 | Audio | Menu, video and loading sound; XMA voices and Opus streams decode | Reverb is silent; Opus results unverified against the title |
 | GPU: menus | Draws, compute and presentation on host D3D12; only changed title memory is copied | Frame pacing drifts on one screen in release builds |
 | GPU: world | The scene is drawn and presented: mesh pipelines, indirect execution, views the shaders pick from the heap themselves, title memory read by address (ray-tracing structures), depth written from compute, pipelines pre-built or made by worker threads and kept on disk | Lighting (surfaces are unlit) and some missing geometry; frames take 1-2 s; draws of untranslated shaders are dropped; real queries, depth bounds, HDR and scaling are missing |
@@ -250,8 +250,9 @@ limits them. This scales the displayed image; it does not change the
 console render resolution or the swap-chain buffers. With the variable
 unset, window sizing is unchanged.
 
-Input: XInput pads. With none connected the keyboard is a pad while the
-title's window has focus:
+XInput pads and Sony DualSense controllers feed the same in-game pad by default.
+DualSense works over USB and Bluetooth. The keyboard also controls that pad
+while the title's window has focus.
 
 | Keys | Pad |
 |------|-----|
@@ -311,8 +312,11 @@ The on/off switches below (`...=1`) are off when unset or set to `0`.
 | `VICTORY_LOG=<target>=debug,...` | debug and trace output |
 | `VICTORY_STACKS=20,60` | every thread's stack at those seconds |
 | `VICTORY_WATCH=<rva>,...` | logs a title u32 when it changes |
-| `VICTORY_POKE=<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say) |
+| `VICTORY_POKE=[<hash>@]<rva>:<byte>,...` | writes a title byte twice a second (a hang watchdog's tick, say); in every build, not only `diagnostics`. With `<hash>@` only into the build whose image hash (`victory-image-<hash>.dll`) starts with it. The launchers set `b99f876b74d4a77f@71b6330:1`: that build's 30 s watchdog (its write to 0 at +0x23cf683) starts over while the bit is set. `off`: nothing |
 | `VICTORY_KEYS=30:Enter,35:X` | presses keys at those seconds, focus or not |
+| `VICTORY_KEYS_UNTIL=<file>` | no more of those keys once the file is there (a script makes it when the world draws: a run with nobody at the keyboard) |
+| `VICTORY_SAMPLER_ORDER=0` | static samplers in the order each process meets them; by default they are made in the order of `pipelines/static-samplers.txt`, so the driver's disk cache finds pipelines again across runs (from VIctory-NVIDIA) |
+| `VICTORY_SHARED_PRESSURE=0` | the card's share of the PC's memory (Task Manager's "Shared GPU memory", half the RAM) is not watched; by default memory pressure is on from 85 % of it (off under 75 %) and critical from 95 %, so spares, staging and texture prefetch shrink before every shared buffer is refused (#156, #206) |
 | `VICTORY_CRASH_SAVE=<rva>:<len>,...` | saves title memory to the cache folder on a crash |
 | `VICTORY_CAPTURE=<dir>` | saves presented frames (powers of two, or `VICTORY_CAPTURE_FRAMES=<list>`) |
 | `VICTORY_DUMP_TARGETS=1` | with the two above, saves every render target of those frames |

@@ -1,0 +1,54 @@
+name: Waiting for reporter
+
+# An issue labelled "waiting for reporter" is one where we asked its reporter
+# for a retest, a log or an answer. It is closed after 7 days without any
+# activity, with a message inviting them to reopen. Any reply from someone
+# other than the maintainer takes the label off (the job below), so an issue
+# that moves again is never closed by this.
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  close-quiet:
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/stale@v9
+        with:
+          only-issue-labels: 'waiting for reporter'
+          days-before-issue-stale: 7
+          days-before-issue-close: 0
+          stale-issue-label: 'no reply'
+          stale-issue-message: ''
+          close-issue-message: >-
+            Closing: we asked for a retest or more information a week ago and
+            haven't heard back. If the problem is still there on current main,
+            please reopen this issue (or comment) with the launcher's
+            `logs\session-<time>.log`, and we'll pick it up again.
+          close-issue-reason: not_planned
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
+          operations-per-run: 100
+
+  reporter-replied:
+    if: >-
+      github.event_name == 'issue_comment'
+      && !github.event.issue.pull_request
+      && contains(github.event.issue.labels.*.name, 'waiting for reporter')
+      && github.event.comment.user.login != github.repository_owner
+      && github.event.comment.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh issue edit "$NUMBER" --repo "$REPO" --remove-label "waiting for reporter"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}

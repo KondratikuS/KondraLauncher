@@ -168,6 +168,37 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
+    // clock ticks at that interval (victory-gpu), and the title is given
+    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
+    // overrides it; `off` leaves the title alone).
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
+        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+        match title_rate(ms, asked.as_deref()) {
+            Some(rate) => {
+                let size = image.info().size_of_image as usize;
+                // SAFETY: the image stays mapped and nothing of it has run yet.
+                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                println!(
+                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                    SITES.len(),
+                    title_interval_us(rate, false)
+                );
+            }
+            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+        }
+    }
+    // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
+    // VICTORY_UPSCALER; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -177,6 +208,9 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // Outside the diagnostics too: a title's hang watchdog fires while the
+    // first world frames wait for their compute pipelines.
+    poke(&hash[..16], image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -205,7 +239,7 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
+    timers(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -253,23 +287,71 @@ fn watch(base: usize, size: usize) {
     });
 }
 
+/// Debugging aid: `VICTORY_TIMER_LOG=1` logs the title's timers once a
+/// second (`victory_loader::frame_rate`): its frame time and limiter flag,
+/// and each timer's two times, step in seconds and in milliseconds. Whether
+/// game time keeps to the wall clock at any frame rate is read from these.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn timers(base: usize, size: usize) {
+    use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
+    if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
+        return;
+    }
+    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let u32_at = |rva: usize| {
+            // SAFETY: inside the mapped image (checked above), title data.
+            unsafe { ((base + rva) as *const u32).read_volatile() }
+        };
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let timers: Vec<String> = TIMERS
+                .iter()
+                .map(|&t| {
+                    let step = f32::from_bits(u32_at(t + 0xc));
+                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                })
+                .collect();
+            eprintln!(
+                "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
+                start.elapsed().as_millis(),
+                u32_at(FRAME_US),
+                u32_at(LIMITER_ON) & 0xff,
+                victory_hle::frames_begun(),
+                timers.join(" | ")
+            );
+        }
+    });
+}
+
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
 /// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
-/// writable title data.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn poke(base: usize, size: usize) {
+/// writable title data. Grand Theft Auto VI's watchdog (title+0x2215a60)
+/// starts its count again on every pass while title+0x71b6330 has bit 0 set.
+/// An entry `<hash>@<rva>:<byte>` is only for the title build whose image
+/// hash (`victory-image-<hash>.dll`) starts with `<hash>`: the launchers'
+/// `b99f876b74d4a77f@71b6330:1` writes nothing into another build, where
+/// that address is other data. `VICTORY_POKE=off`: nothing.
+#[cfg(windows)]
+fn poke(title: &str, base: usize, size: usize) {
     let Ok(list) = std::env::var("VICTORY_POKE") else {
         return;
     };
-    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    let pokes: Vec<(usize, u8)> = list
-        .split(',')
-        .filter_map(|p| p.split_once(':'))
-        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
-        .filter(|&(rva, _)| rva < size)
-        .collect();
+    let pokes = pokes_for(&list, title, size);
+    // Said at warn, which the launchers log: whether a run had the
+    // watchdog's flag held is otherwise not in its log (#161).
+    if pokes.is_empty() {
+        if !list.trim().eq_ignore_ascii_case("off") {
+            tracing::warn!(list = %list, title, "VICTORY_POKE: nothing for this title build, nothing written");
+        }
+        return;
+    }
+    tracing::warn!(?pokes, title, "VICTORY_POKE: these title bytes are written twice a second");
     std::thread::spawn(move || {
         loop {
             for &(rva, byte) in &pokes {
@@ -279,6 +361,25 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// The `(rva, byte)` writes `VICTORY_POKE`'s `list` asks of the title whose image hash is
+/// `title`, inside an image of `size` bytes.
+#[cfg(any(windows, test))]
+fn pokes_for(list: &str, title: &str, size: usize) -> Vec<(usize, u8)> {
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    list.split(',')
+        .filter_map(|entry| match entry.split_once('@') {
+            Some((build, rest)) => {
+                let build = build.trim();
+                (!build.is_empty() && title.starts_with(&build.to_ascii_lowercase())).then_some(rest)
+            }
+            None => Some(entry),
+        })
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+        .filter(|&(rva, _)| rva < size)
+        .collect()
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -463,6 +564,27 @@ mod absent_tests {
         let wanted = |dll: &str| dll.starts_with("Title");
         assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
         assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod poke_tests {
+    use super::pokes_for;
+
+    const GTA: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn a_poke_for_a_build_writes_only_into_that_build() {
+        let launchers = "b99f876b74d4a77f@71b6330:1";
+        assert_eq!(pokes_for(launchers, GTA, 0x8000000), [(0x71b6330, 1)]);
+        assert_eq!(pokes_for(launchers, "0123456789abcdef", 0x8000000), []);
+        assert_eq!(pokes_for("B99F876B74D4A77F@71b6330:1", GTA, 0x8000000), [(0x71b6330, 1)]);
+        // Without a build: any title, as before.
+        assert_eq!(pokes_for("71b6330:1,0x10:ff", "0123", 0x8000000), [(0x71b6330, 1), (0x10, 0xff)]);
+        // Off, past the image, or an empty build: nothing.
+        assert_eq!(pokes_for("off", GTA, 0x8000000), []);
+        assert_eq!(pokes_for(launchers, GTA, 0x1000), []);
+        assert_eq!(pokes_for("@71b6330:1", GTA, 0x8000000), []);
     }
 }
 

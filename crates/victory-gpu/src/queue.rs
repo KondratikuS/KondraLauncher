@@ -245,9 +245,10 @@ fn submit_split(this: This, lists: &[This]) {
             .collect();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
-        // in `submit_cut` (the lists are not detached here, so nothing else
+        // in `submit_cut` (which does this after the same call, for the
+        // same reason: the lists are not detached here, so nothing else
         // gives their fresh tables' dynamic slots back before the title
-        // resets them; kem 1d3b4143, fx af23c65).
+        // resets them).
         crate::list::tables_done(&lists[..cut]);
     }
     if cut < lists.len() {
@@ -797,6 +798,26 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
+/// SuspendX `(flags)`: the title suspends its queues before the process is
+/// suspended (it calls it when its window closes or loses focus,
+/// title+0x24900a5), and takes the submitted work as done. On the host the
+/// queue keeps running; what was submitted is sent and the flights in the
+/// air are waited for, as for a fence the title blocks on. It answered
+/// E_NOTIMPL ("method not implemented", the last line of every log).
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    #[cfg(windows)]
+    {
+        before_sync();
+        crate::host::settle_for_fence();
+    }
+    S_OK
+}
+
+/// ResumeX: the queue takes submissions again; it never stopped here.
+extern "system" fn resume_x(_: This) -> HRESULT {
+    S_OK
+}
+
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
@@ -1223,7 +1244,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1234,6 +1255,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (newer: 0xb8)
+    (22, resume_x as *const ()),             // 0xb0 (newer: 0xc0)
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1312,6 +1335,24 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
     }
 
+    /// SuspendX and ResumeX (0xb8 and 0xc0 in newer titles' queues, two
+    /// slots earlier in older ones) succeed; they answered E_NOTIMPL.
+    #[test]
+    fn queues_suspend_and_resume() {
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let (suspend, resume) = if signal_slot(q) == 0x80 { (0xb8, 0xc0) } else { (0xa8, 0xb0) };
+        assert_eq!(slot::<extern "system" fn(This, u32) -> HRESULT>(q, suspend)(q, 0), S_OK);
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(q, resume)(q), S_OK);
+    }
+
     /// The title's compute queue: `{COMPUTE, 0, pipe 1, queue 0}`.
     #[test]
     fn console_queues_are_created_as_on_pc() {
@@ -1340,7 +1381,7 @@ mod tests {
 
     #[test]
     fn a_pair_of_timestamps_shows_the_load_it_is_given() {
-        let (start, end) = (0xd0419_6698, 0xd0419_6690);
+        let (start, end) = (0xd_0419_6698, 0xd_0419_6690);
         assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);

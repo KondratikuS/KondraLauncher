@@ -412,6 +412,15 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         #[cfg(not(windows))]
         let words = |_: usize| None::<Vec<u64>>;
         let description = words(desc as usize);
+        #[cfg(windows)]
+        if let Some(w) = &description {
+            dump_parts(SLOT, calls, w);
+            // The first word points at more (the 0x1c8 description's
+            // shader list): its parts too, as word 100 on.
+            if let Some(first) = words(w[0] as usize) {
+                dump_parts(SLOT, calls + 100_000, &first);
+            }
+        }
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
@@ -478,6 +487,206 @@ fn pieces_counted(slot: usize, made: Result<HRESULT, &'static str>) -> (Option<H
     }
 }
 
+/// `len` bytes at `at`, read through the kernel (an address the title
+/// passed, not known to be mapped); `None` if they cannot be read.
+#[cfg(windows)]
+fn title_bytes(at: u64, len: u64) -> Option<Vec<u8>> {
+    let mut bytes = vec![0u8; usize::try_from(len).ok()?];
+    (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then_some(bytes)
+}
+
+/// `VICTORY_PIPELINE_PARTS=<folder>`: each part of the descriptions the
+/// title passes to device methods 0x1c8 and 0x218 is written there once, as
+/// `<slot>-<call>-<word>.bin` (game data: keep the folder outside the
+/// repository), so that the formats can be read.
+#[cfg(windows)]
+fn dump_parts(slot: usize, call: u32, words: &[u64]) {
+    if call > 16 {
+        return;
+    }
+    dump_parts_always(slot, call, words);
+}
+
+/// [`dump_parts`] for any call number.
+#[cfg(windows)]
+fn dump_parts_always(slot: usize, call: u32, words: &[u64]) {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PARTS").map(Into::into)) else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(dir);
+    let mut index = String::new();
+    for (n, w) in words.iter().enumerate() {
+        index.push_str(&format!("{n:2} {w:#x}
+"));
+    }
+    let _ = std::fs::write(dir.join(format!("{slot:#x}-{call}-words.txt")), index);
+    // Word 0: the root signature, ours: its serialized form.
+    if let Some(blob) = words.first().and_then(|&w| crate::root::blob_of(w as This)) {
+        let _ = std::fs::write(dir.join(format!("{slot:#x}-{call}-root.bin")), blob);
+    }
+    // A pointer followed by a plausible size: the part it names.
+    for n in 1..words.len().saturating_sub(1) {
+        let (at, len) = (words[n], words[n + 1]);
+        if at > 0x10000 && (1..=0x10_0000).contains(&len)
+            && let Some(bytes) = title_bytes(at, len)
+        {
+            let _ = std::fs::write(dir.join(format!("{slot:#x}-{call}-{n}.bin")), bytes);
+        }
+    }
+}
+
+/// With `VICTORY_PIPELINE_PARTS`: the first 32 0x218 calls whose package
+/// does not translate, their parts (as [`dump_parts`] writes them, by
+/// call number) and why, in `0x218-<call>-why.txt` (for working out the
+/// root layout those packages leave out).
+#[cfg(windows)]
+fn dump_untranslated(call: u32, words: &[u64]) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static FOUND: AtomicU32 = AtomicU32::new(0);
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PARTS").map(Into::into)) else {
+        return;
+    };
+    if call <= 16 || FOUND.load(Ordering::Relaxed) >= 32 {
+        return;
+    }
+    let Ok(package) = fspx_package(words) else {
+        return;
+    };
+    let container = victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC, &package)]);
+    if let Err(why) = crate::pipeline::translate_check(&container) {
+        if FOUND.fetch_add(1, Ordering::Relaxed) >= 32 {
+            return;
+        }
+        dump_parts_always(0x218, call, words);
+        let _ = std::fs::write(dir.join(format!("0x218-{call}-why.txt")), why);
+    }
+}
+
+/// Device method 0x218: a compute pipeline from the parts of a console
+/// shader package, `(this, description, interface id, out)`. The
+/// description (title+0x24800d5 makes them) is u64 words: the root
+/// signature, then pointer and size of the pipeline registers (0x1c bytes:
+/// thread-group size, wave32 flag, COMPUTE_PGM_RSRC1/2), of the pipeline
+/// metadata (0x14, a hash), of the GFX10 code (GPU memory) and of the
+/// program metadata (user data and resources); the same four parts an
+/// `FSPX` package holds (`victory_shader::native::fspx_program`, the AMD
+/// upscaler's form). They are put together as one and translated as a
+/// container of it. A description that does not have that shape fails as
+/// before, and says why once.
+#[cfg(windows)]
+extern "system" fn fspx_compute(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    let words: Option<Vec<u64>> = title_bytes(desc as u64, 16 * 8).map(|b| {
+        b.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect()
+    });
+    // Off unless `VICTORY_FSPX_COMPUTE=1`: with these pipelines made (those
+    // whose shader translates) the title takes a compute path it did not
+    // take without them, and the world drew flat grey but for the UI (RTX
+    // 5070 Ti, 2026-11-28, two sessions; the session before, without this
+    // method, drew it). Until that path draws right, none is made, as
+    // before this method was.
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("VICTORY_FSPX_COMPUTE").is_none_or(|v| v != "1")) {
+        if let Some(words) = &words {
+            dump_untranslated(call, words);
+        }
+        return unknown_pipeline::<0x218>(this, desc, iid, out);
+    }
+    let Some(words) = words else {
+        return unknown_pipeline::<0x218>(this, desc, iid, out);
+    };
+    dump_parts(0x218, call, &words);
+    match fspx_package(&words) {
+        Ok(package) => {
+            let container = victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC, &package)]);
+            let Some(hr) = crate::pipeline::create_compute_container(&container, iid, out) else {
+                use std::sync::atomic::AtomicU64;
+                static REFUSED: AtomicU64 = AtomicU64::new(0);
+                let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+                if refused <= 2 || refused.is_power_of_two() {
+                    tracing::warn!(calls = call, refused, "device 0x218: its shader does not translate; the title goes without this pipeline");
+                }
+                return E_NOTIMPL;
+            };
+            if call <= 2 || call.is_power_of_two() {
+                tracing::info!(calls = call, hr = format_args!("{hr:#x}"), code = words[6], "device 0x218: a compute pipeline from console shader parts");
+            }
+            hr
+        }
+        Err(why) => {
+            if call <= 4 || call.is_power_of_two() {
+                tracing::warn!(calls = call, why, words = format_args!("{words:x?}"), "device 0x218: not the shader parts expected; the title goes without this pipeline");
+            }
+            E_NOTIMPL
+        }
+    }
+}
+
+/// The FSPX package of a 0x218 description's parts (see [`fspx_compute`]),
+/// checked by parsing it as the translator will.
+#[cfg(windows)]
+fn fspx_package(words: &[u64]) -> Result<Vec<u8>, &'static str> {
+    fspx_package_from(words, |n| title_bytes(words[n], words[n + 1]))
+}
+
+/// [`fspx_package`] with the part named by words `n` and `n + 1` read by
+/// `read(n)` (title memory, or a dump of it).
+#[cfg(windows)]
+fn fspx_package_from(words: &[u64], read: impl Fn(usize) -> Option<Vec<u8>>) -> Result<Vec<u8>, &'static str> {
+    const PACKET: u64 = 0x1c;
+    let part = |n: usize, most: u64| -> Result<Vec<u8>, &'static str> {
+        let len = words[n + 1];
+        if len == 0 || len > most {
+            return Err("a part of an unexpected size");
+        }
+        read(n).filter(|b| b.len() as u64 == len).ok_or("a part that cannot be read")
+    };
+    if words.len() < 9 || words[2] != PACKET {
+        return Err("no 0x1c-byte register packet second");
+    }
+    let parts = [
+        (0u32, part(1, PACKET)?),
+        (1, part(3, 0x1000)?),
+        (6, part(5, 0x10_0000)?),
+        (7, part(7, 0x1_0000)?),
+    ];
+    // "FSPX", version, entry count, size; 16-byte entries (kind, offset,
+    // size, 0); the parts, each at a multiple of four.
+    let header = 0x10 + 16 * parts.len();
+    let mut data = Vec::new();
+    let mut entries = Vec::new();
+    for (kind, bytes) in &parts {
+        let offset = header + data.len();
+        entries.push((*kind, offset as u32, bytes.len() as u32));
+        data.extend_from_slice(bytes);
+        data.resize(data.len().next_multiple_of(4), 0);
+    }
+    let mut package = Vec::with_capacity(header + data.len());
+    package.extend_from_slice(b"FSPX");
+    for v in [1u32, parts.len() as u32, (header + data.len()) as u32] {
+        package.extend_from_slice(&v.to_le_bytes());
+    }
+    for (kind, offset, len) in entries {
+        for v in [kind, offset, len, 0] {
+            package.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    package.extend_from_slice(&data);
+    victory_shader::native::fspx_program(&package).map_err(|e| match e {
+        victory_shader::ShaderError::Malformed(why) => why,
+        _ => "parts the translator does not take",
+    })?;
+    Ok(package)
+}
+
 /// The host device's state: the console's device is removed when the host's is
 /// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
@@ -531,7 +740,14 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    #[cfg(windows)]
+    {
+        f[67] = fspx_compute as *const (); // 0x218
+    }
+    #[cfg(not(windows))]
+    {
+        f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    }
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -554,6 +770,81 @@ static FUNCTIONS: Table<160> = {
 
 #[cfg(test)]
 mod tests {
+
+    /// A 0x218 description of console shader parts (register packet,
+    /// pipeline metadata, GFX10 code, program metadata) becomes an FSPX
+    /// package the translator takes; a packet of another size is refused.
+    #[cfg(windows)]
+    /// `VICTORY_PIPELINE_PARTS=<folder> cargo test -p victory-gpu --lib
+    /// dumped_compute_parts -- --ignored --nocapture`: the shader hash and
+    /// translation of each 0x218 call dumped there (game data: nothing of
+    /// it is kept).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs VICTORY_PIPELINE_PARTS dumps"]
+    fn dumped_compute_parts() {
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_PIPELINE_PARTS").expect("VICTORY_PIPELINE_PARTS"));
+        for call in 1..=16 {
+            let Ok(index) = std::fs::read_to_string(dir.join(format!("0x218-{call}-words.txt"))) else {
+                continue;
+            };
+            let words: Vec<u64> = index
+                .lines()
+                .filter_map(|l| u64::from_str_radix(l.split_whitespace().nth(1)?.trim_start_matches("0x"), 16).ok())
+                .collect();
+            let package = super::fspx_package_from(&words, |n| std::fs::read(dir.join(format!("0x218-{call}-{n}.bin"))).ok());
+            match package {
+                Ok(p) => {
+                    let container = victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC, &p)]);
+                    let hash = blake3::hash(&container).to_hex()[..16].to_owned();
+                    let done = crate::pipeline::translate_for_test(&container);
+                    println!("call {call}: shader {hash}: {}", done.err().unwrap_or_else(|| "translates".into()));
+                }
+                Err(why) => println!("call {call}: {why}"),
+            }
+        }
+    }
+
+    #[test]
+    fn console_shader_parts_make_a_compute_package() {
+        let mut packet = [0u8; 0x1c];
+        packet[0x0c..0x12].copy_from_slice(&[64, 0, 1, 0, 1, 0]); // 64x1x1
+        packet[0x12] = 0x10; // wave32
+        let pipeline_meta = [0u8; 0x14];
+        let code: Vec<u8> = 0xBF81_0000u32.to_le_bytes().to_vec(); // s_endpgm
+        // u32 0x403, u32 size - 0x14, u32 code dwords, u64 0, u8 0x40,
+        // first user-data dword, record count, 0; then the hash record.
+        let mut meta = Vec::new();
+        for v in [0x403u32, 0x18 + 32 - 0x14, 1] {
+            meta.extend_from_slice(&v.to_le_bytes());
+        }
+        meta.extend_from_slice(&[0; 8]);
+        meta.extend_from_slice(&[0x40, 0, 0, 0]);
+        let mut hash = [0u8; 32];
+        hash[0] = 0x43;
+        meta.extend_from_slice(&hash);
+        let ptr = |b: &[u8]| b.as_ptr() as u64;
+        let len = |b: &[u8]| b.len() as u64;
+        let mut words = vec![
+            0x1234,
+            ptr(&packet),
+            len(&packet),
+            ptr(&pipeline_meta),
+            len(&pipeline_meta),
+            ptr(&code),
+            len(&code),
+            ptr(&meta),
+            len(&meta),
+        ];
+        let package = super::fspx_package(&words).expect("a package");
+        let native = victory_shader::native::fspx_program(&package).unwrap();
+        assert!(!native.wave64);
+        assert_eq!(native.code, code);
+        let container = victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC, &package)]);
+        assert!(victory_shader::emit::translate(&container).is_ok());
+        words[2] = 0x20;
+        assert!(super::fspx_package(&words).is_err());
+    }
     use super::*;
     use crate::object::slot;
 

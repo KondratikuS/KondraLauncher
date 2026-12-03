@@ -71,6 +71,14 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    if let Some(own) = own_cpus() {
+        // SAFETY: our own thread and a list of the system's own set ids.
+        let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), own.as_ptr(), own.len() as u32) };
+        if ok == 0 {
+            tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on VICTORY_OWN_CPUS");
+        }
+        return;
+    }
     if stage() < from {
         return;
     }
@@ -92,9 +100,88 @@ fn ask(what: &str, from: u32) {
     }
 }
 
+/// The processors our own threads keep to (`VICTORY_OWN_CPUS=<first>-<last>`
+/// by logical processor number, or `auto`: every processor whose last-level
+/// cache is not processor 0's, the other die of a two-die Ryzen); `None`: not
+/// asked (the default), or not understood. From KyleS98/VIctory-Neo
+/// (`cores.rs`): the title keeps its own threads on the first die of a
+/// Ryzen 9 9950X3D (the one with the stacked cache), and ours ran on both
+/// dies, beside the title's busiest threads; kept on the other die, they
+/// leave the title's die to it. Both dies are of one efficiency class, so
+/// `VICTORY_FAST_CORES` asks nothing there. Once chosen, the set is also the
+/// process's default, for our threads that never ask; the title's threads
+/// have affinities of their own, which a process default does not change.
+fn own_cpus() -> Option<&'static Vec<u32>> {
+    static OWN: std::sync::OnceLock<Option<Vec<u32>>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+        let asked = std::env::var("VICTORY_OWN_CPUS").ok()?;
+        let asked = asked.trim();
+        let all = cpu_logical();
+        let chosen = chosen_of(asked, &all)?;
+        if chosen.is_empty() || chosen.len() >= all.len() {
+            tracing::warn!(asked, of = all.len(), "VICTORY_OWN_CPUS: no processors of that name, or all of them: left as it is");
+            return None;
+        }
+        // SAFETY: our own process and a list of the system's own set ids.
+        let ok = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), chosen.as_ptr(), chosen.len() as u32) };
+        tracing::info!(asked, processors = chosen.len(), of = all.len(), default = ok != 0, "our own threads are kept on these processors (VICTORY_OWN_CPUS)");
+        Some(chosen)
+    })
+    .as_ref()
+}
+
+/// The set ids `VICTORY_OWN_CPUS` names among `all` (id, logical processor,
+/// last-level cache).
+fn chosen_of(asked: &str, all: &[(u32, u8, u8)]) -> Option<Vec<u32>> {
+    if asked.eq_ignore_ascii_case("auto") {
+        let first = all.iter().find(|c| c.1 == 0)?.2;
+        return Some(all.iter().filter(|c| c.2 != first).map(|c| c.0).collect());
+    }
+    let (from, to) = asked.split_once('-')?;
+    let (from, to) = (from.trim().parse::<u8>().ok()?, to.trim().parse::<u8>().ok()?);
+    Some(all.iter().filter(|c| (from..=to).contains(&c.1)).map(|c| c.0).collect())
+}
+
+/// The system's processor sets of group 0: (id, logical processor, last-level cache).
+fn cpu_logical() -> Vec<(u32, u8, u8)> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0) };
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+        if info.Size == 0 {
+            break;
+        }
+        // SAFETY: the record's type is CpuSet (the only one there is).
+        let set = unsafe { &info.Anonymous.CpuSet };
+        if set.Group == 0 {
+            sets.push((set.Id, set.LogicalProcessorIndex, set.LastLevelCacheIndex));
+        }
+        at += info.Size as usize;
+    }
+    sets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_cpus_auto_is_the_other_cache_and_a_range_is_by_number() {
+        let all = [(256, 0, 0), (257, 1, 0), (258, 2, 2), (259, 3, 2)];
+        assert_eq!(chosen_of("auto", &all).unwrap(), [258, 259]);
+        assert_eq!(chosen_of("1-2", &all).unwrap(), [257, 258]);
+        assert!(chosen_of("x", &all).is_none());
+    }
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {

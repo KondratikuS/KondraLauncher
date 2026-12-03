@@ -3,8 +3,21 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+// The title's code runs natively inside this process and calls the Windows
+// API, so the program is a Windows executable on every host. The libraries
+// still check on other targets.
+#[cfg(not(windows))]
+compile_error!(
+    "victory only builds for Windows (x86_64-pc-windows-msvc). On Linux, cross-compile with cargo-xwin: \
+     `cargo xwin build --release --locked -p victory --target x86_64-pc-windows-msvc`, \
+     then run it with scripts/play-proton.sh (see docs/linux.md)."
+);
+
+#[cfg(all(windows, feature = "agility-sdk"))]
+mod agility;
 mod census;
 mod inspect;
+mod memcmp;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -30,6 +43,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once at startup
 enum Command {
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
@@ -123,6 +137,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Print a no-host line with the fingerprint and pipeline key for each refusal.
+        #[arg(long)]
+        list_no_host: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -237,11 +254,13 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, library: true, these: None, .. } => warm::into_library(jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these, .. } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, list_no_host, these, .. } => {
+            warm::run(jobs, limit, again, used, list_no_host, these)
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs, used } => {
             translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, used, None)?;
+            warm::run(jobs, None, false, used, false, None)?;
             warm::into_library(jobs)
         }
         Command::Run {

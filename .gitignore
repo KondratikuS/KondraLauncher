@@ -28,6 +28,9 @@
 # Executables, libraries, symbols
 *.exe
 *.dll
+*.log
+*.out
+validate_*.txt
 *.pdb
 *.lib
 *.sys
@@ -76,3 +79,10 @@
 *.swp
 Thumbs.db
 .DS_Store
+.direnv/
+# `nix build` / `nix develop` result symlinks
+/result
+/result-*
+
+# Play-session logs written by the Play-VIctory*.cmd launchers
+/logs/

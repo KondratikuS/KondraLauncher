@@ -154,7 +154,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
-    WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    // Only the walls trace reads the list, so it isn't kept without it.
+    if walls_trace() > 0 {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
+    }
     put(out, file)
 }
 
@@ -227,6 +230,13 @@ extern "system" fn create_queue(
     )
 }
 
+extern "system" fn set_cpu_affinity(_: Factory, _mask: u64) -> HRESULT {
+    S_OK
+}
+extern "system" fn set_debug_flags(_: Factory, _flags: u32) -> HRESULT {
+    S_OK
+}
+
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
 /// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
 /// starve the remaining cores.
@@ -262,8 +272,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<3> as *const (),            // 0x18 (2020: queue creation)
     open_file as *const (),               // 0x20
     create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
+    set_cpu_affinity as *const (),        // 0x30
+    set_debug_flags as *const (),         // 0x38
     set_staging_buffer_size as *const (), // 0x40
     missing::<9> as *const (),
     create_queue as *const (), // 0x50
@@ -439,7 +449,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     /// Read at a time.
     const MOST: usize = 1 << 20;
     let sector = SECTOR as u64;
-    if offset % sector == 0 && out.len() % SECTOR == 0 && out.as_ptr() as usize % SECTOR == 0 {
+    if offset.is_multiple_of(sector) && out.len().is_multiple_of(SECTOR) && (out.as_ptr() as usize).is_multiple_of(SECTOR) {
         return read_overlapped(file, out, offset);
     }
     thread_local! {
@@ -457,12 +467,27 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+type FileRef = *const Instance<File>;
+
+extern "system" fn file_close(this: FileRef) {
+    release(this.cast_mut());
+}
+extern "system" fn file_get_handle(this: FileRef, out: *mut *mut c_void) {
+    use std::os::windows::io::AsRawHandle;
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let handle = unsafe { &*this }.state.files.first.as_raw_handle();
+    unsafe { out.write(handle) };
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
+    file_close as *const (),      // 0x18
+    file_get_handle as *const (), // 0x20
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
@@ -600,6 +625,13 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// How many workers: `VICTORY_DSTORAGE_WORKERS=n` (1 to 64), or one per
+/// logical processor. Fewer leaves more of the processors to the frame
+/// threads during streaming bursts, but loading can take longer.
+fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+    asked.map_or(processors, |n| n.clamp(1, 64))
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -629,16 +661,31 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let workers = worker_count(
+            std::env::var("VICTORY_DSTORAGE_WORKERS").ok().and_then(|v| v.trim().parse().ok()),
+            std::thread::available_parallelism().map_or(4, |n| n.get()),
+        );
+        // `VICTORY_DSTORAGE_PRIORITY=below`: workers below normal, behind the
+        // frame threads (the title's own streaming thread already is).
+        let below = std::env::var("VICTORY_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "below");
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        if below {
+                            use windows_sys::Win32::System::Threading::{
+                                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                            };
+                            // SAFETY: the pseudo-handle of the calling thread.
+                            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                        }
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, below, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -675,7 +722,8 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     } else {
         let files = WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner());
         let source = request.source as usize;
-        files.iter().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
+        // From the back: an address used again names the file opened last.
+        files.iter().rev().find(|f| f.0 == source).map_or_else(|| "?".to_string(), |f| f.1.clone())
     };
     let hr = match result {
         Ok(()) => 0,
@@ -1413,6 +1461,8 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         let mut packed = vec![0; request.intermediate_size as usize];
         let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
+        // The compressed bytes aren't needed past here: not held while BCPack unpacks.
+        drop(source);
         Cow::Owned(packed)
     } else {
         source
@@ -1737,6 +1787,49 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
+#[repr(C)]
+struct QueueInfo {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    _pad: [u8; 5],
+    name: *const c_char,
+    empty_slots: u16,
+    auto_submit: u16,
+}
+
+extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
+    if info.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let id = unsafe { &*this }.state.id;
+    let (capacity, entries) = scheduler()
+        .map(|s| {
+            let lanes = s.lock();
+            lanes
+                .lanes
+                .get(&id)
+                .map_or((0, 0), |l| (l.capacity, l.entries()))
+        })
+        .unwrap_or((0, 0));
+    let empty = capacity.saturating_sub(entries).saturating_sub(1);
+    let half = capacity / 2;
+    let until = half.saturating_sub(entries.min(half));
+    // SAFETY: the title passes a valid pointer.
+    unsafe {
+        info.write(QueueInfo {
+            source_type: 0,
+            capacity: capacity as u16,
+            priority: 0,
+            _pad: [0; 5],
+            name: std::ptr::null(),
+            empty_slots: empty as u16,
+            auto_submit: until as u16,
+        });
+    }
+}
+
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 static QUEUE_VTABLE: Methods<12> = Methods([
@@ -1751,7 +1844,7 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     close as *const (),           // 0x40
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    query as *const (),           // 0x58
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -2146,7 +2239,7 @@ mod tests {
         for round in 0..2 {
             for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
                 let file = Files::open_for_test(&path, mode);
-                let at: Vec<u64> = (0..READS).map(|_| random() % (len - SIZE as u64) & !15).collect();
+                let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
                 for pass in ["cold", "again"] {
                     let next = std::sync::atomic::AtomicUsize::new(0);
                     let busy = AtomicU64::new(0);
@@ -2274,6 +2367,15 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    #[test]
+    fn worker_count_follows_the_processors_and_the_switch() {
+        assert_eq!(worker_count(None, 24), 24);
+        assert_eq!(worker_count(None, 128), 128); // unset: as before, unclamped
+        assert_eq!(worker_count(Some(0), 24), 1);
+        assert_eq!(worker_count(Some(8), 24), 8);
+        assert_eq!(worker_count(Some(100), 24), 64);
     }
 
     #[test]

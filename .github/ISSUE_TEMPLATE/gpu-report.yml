@@ -1,0 +1,60 @@
+name: GPU Compatibility / Performance Report
+description: Share your GPU, VRAM, launcher profile, and frame-time results.
+title: "[GPU] "
+labels: ["gpu-report"]
+body:
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & VRAM
+      description: Exact GPU model and VRAM size (e.g. RTX 3050 4 GB, RX 7900 XTX 24 GB)
+      placeholder: "RTX 3050 4 GB"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10 (Agility SDK)
+        - Linux (Wine / Proton)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: launcher
+    attributes:
+      label: Launcher / Profile Used
+      options:
+        - Play-VIctory.cmd (8 GB+ default)
+        - Play-VIctory-4GB.cmd (4 GB VRAM / Series S)
+        - Play-VIctory-AMD.cmd (AMD 16 GB+)
+        - Play-VIctory-16GB.cmd (16 GB+, NVIDIA or AMD)
+        - scripts\play.ps1 (Diagnostics)
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: GPU Driver Version
+      placeholder: "e.g. NVIDIA 566.14 / AMD Adrenalin 26.10.1"
+    validations:
+      required: false
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Performance & Visual Results
+      description: Average FPS / frame time, VRAM usage, and any visual or stability notes.
+      placeholder: "Average ~30 FPS at 720p, ~3.6 GB VRAM used, no crashes."
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Session Log (optional)
+      description: Paste relevant lines or attach your `logs\session-*.log` file.

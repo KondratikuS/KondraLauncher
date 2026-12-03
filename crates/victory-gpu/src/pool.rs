@@ -28,7 +28,27 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// Bytes of a block; pieces of more than half of one are not pooled (with
 /// blocks made ahead, [`ahead`]: of more than one).
 const BLOCK: u64 = 64 << 20;
-/// Blocks with nothing in them that are kept.
+
+/// The size of a block of textures: `VICTORY_TEXTURE_BLOCK_MB` (4 to 64, a
+/// power of two; 64 unless set). A block goes back to the card only when no
+/// texture is left in it; while the title streams textures in and out, a
+/// third of 64 MiB blocks stood free in pieces (0.95 of 3.07 GB) on a card
+/// over its budget, and smaller ones empty out more often.
+fn texture_block() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_BLOCK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|mb| (4..=64).contains(mb) && mb.is_power_of_two())
+            .map_or(BLOCK, |mb| mb << 20)
+    })
+}
+/// Blocks with nothing in them that are kept. This and the other counts of
+/// kept blocks ([`SPARE_KEPT`], [`kept_for`], [`ahead`], [`SPARES`]) are of
+/// 64 MiB ([`BLOCK`]); a pool of smaller blocks keeps as many bytes in more of
+/// them ([`Pool::scale`]): `VICTORY_TEXTURE_BLOCK_MB` changes the size of a
+/// block and nothing else.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
 const SPARE_KEPT: usize = 64;
@@ -56,8 +76,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             0
         } else if pressure {
             1
+        } else if crate::residency::limited_host_ram() {
+            // 32 GB of RAM or less: two (#150; on 16 GB the PC's memory ran
+            // out first, #156).
+            2
         } else {
-            limit
+            // No more than its own count: `limit` is the card's (up to
+            // 4 GiB of blocks), and these are the PC's memory.
+            STAGING_KEPT.min(limit)
         };
         pool.reclaim(tick, staging_limit, true);
     }
@@ -65,8 +91,54 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => kept_for(budget),
         _ => SPARE,
+    }
+}
+
+/// Empty blocks kept while the card has room: [`SPARE_KEPT`], or below a
+/// 12 GiB budget a tenth of it (an 8 GB card's 5.4 GB: 8 blocks, where 64
+/// were 4 GiB of empty blocks on it).
+fn kept_for(budget: u64) -> usize {
+    if budget >= 12 << 30 {
+        return SPARE_KEPT;
+    }
+    ((budget / 10 / BLOCK) as usize).clamp(SPARE, SPARE_KEPT)
+}
+
+/// What a piece given back waits for besides [`REST`]: every submission
+/// begun or queued when it came back has finished, [`crate::host::bury_lag`]
+/// more after them, and [`SETTLE`] ms. Then
+/// nothing the card was told before is still running (as [`REST`] is meant
+/// to make sure of) and the piece is used again. With [`REST`] alone, the
+/// pieces of the textures and staging buffers of a world loading at some
+/// 1 GB/s rested 2.5 s each: 4.1 GB of texture blocks and 2.8 GB of staging
+/// on an 8 GB card that also shows a desktop (run vtree4, under Proton, where
+/// what does not fit is refused and not moved to the PC's memory).
+/// `VICTORY_POOL_FENCED=0`: [`REST`] alone, as before.
+#[derive(Clone, Copy)]
+struct Resting {
+    at: u64,
+    begun: u64,
+}
+
+/// Milliseconds a piece given back rests at least ([`Resting`]).
+const SETTLE: u64 = 100;
+
+impl Resting {
+    fn now(at: u64) -> Resting {
+        Resting { at, begun: crate::host::submissions().0 + crate::queue::queued() }
+    }
+
+    fn over(self, now: u64, finished: u64) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCED").is_none_or(|v| v != "0"))
+            // (Before any submission there is nothing to wait for, and
+            // nothing to tell the timer from: it decides.)
+            && self.begun > 0
+            && now >= self.at + SETTLE
+            // With the same margin as objects let go ([`crate::host::retire`]).
+            && finished.saturating_sub(crate::host::bury_lag()) >= self.begun
     }
 }
 
@@ -223,12 +295,13 @@ pub(crate) fn waits() -> bool {
 /// start. (A piece given back counts as held until it has rested.)
 pub(crate) fn fill() -> [u64; 11] {
     let pool = lock(&TEXTURES);
+    let size = pool.size();
     let mut f = [0u64; 11];
     for block in pool.blocks.iter().flatten() {
-        let holds = BLOCK.saturating_sub(block.room);
+        let holds = size.saturating_sub(block.room);
         f[0] += 1;
         f[1] += block.room;
-        let quarter = (holds * 4 / BLOCK).min(3) as usize;
+        let quarter = (holds * 4 / size).min(3) as usize;
         f[2 + 2 * quarter] += 1;
         f[3 + 2 * quarter] += holds;
     }
@@ -256,7 +329,7 @@ pub(crate) fn log_blocks(memory: Option<[u64; 4]>) {
          blocks made, {not_made} blocks not made for want of room, {past} made without room for textures that could not wait, \
          {given} given back; textures waiting for a place: {no_place_now} looks since the last line, {no_place} since the start",
         if gate() { "" } else { " (VICTORY_POOL_GATE off: a block is made whenever none has room)" },
-        n * 64,
+        crate::pool::texture_block_bytes() >> 20,
         free >> 20,
         h0 >> 20,
         h1 >> 20,
@@ -308,10 +381,11 @@ impl Ripe {
     }
 
     /// Whether a piece of `len` bytes is cut from a block at all.
-    fn pooled(self, len: u64) -> bool {
+    /// `size`: the pool's blocks ([`Pool::size`]).
+    fn pooled(self, len: u64, size: u64) -> bool {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
-        len != 0 && len <= if self.ahead > 0 { BLOCK } else { BLOCK / 2 }
+        len != 0 && len <= if self.ahead > 0 { size } else { size / 2 }
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
@@ -362,6 +436,11 @@ impl Ranges {
     fn whole(&self, size: u64) -> bool {
         self.0.get(&0) == Some(&size)
     }
+
+    /// Its bytes.
+    fn bytes(&self) -> u64 {
+        self.0.values().sum()
+    }
 }
 
 /// A part of a block.
@@ -390,13 +469,22 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Being emptied ([`Pool::drain`]): nothing new is cut from it, and it
+    /// goes back to the card as soon as it is empty.
+    drain: bool,
+    /// When it began to be emptied (ms), and until when it is not chosen
+    /// again after it did not empty in time.
+    drain_at: u64,
+    drain_not_before: u64,
 }
 
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back: when each may be used again at the latest, the
+    /// submissions begun (and queued) when it came back ([`Resting`]), and
+    /// the piece.
+    resting: VecDeque<(u64, Resting, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -408,15 +496,26 @@ struct Pool<B> {
     no_fit: Option<(u64, u64)>,
     /// Blocks given back since the start.
     given: u64,
+    /// The size of its blocks: 0, [`BLOCK`].
+    block: u64,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0, no_fit: None, given: 0, block: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
+    fn size(&self) -> u64 {
+        if self.block == 0 { BLOCK } else { self.block }
+    }
+
+    /// Its blocks to one of [`BLOCK`]: the counts of kept blocks are of those.
+    fn scale(&self) -> usize {
+        (BLOCK / self.size()).max(1) as usize
+    }
+
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
         self.take_ripe(len, align, now, Ripe::ALL, make)
     }
@@ -431,7 +530,8 @@ impl<B: Clone> Pool<B> {
         ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        if !ripe.pooled(len) {
+        let size = self.size();
+        if !ripe.pooled(len, size) {
             return None;
         }
         self.rested(now);
@@ -443,7 +543,9 @@ impl<B: Clone> Pool<B> {
         } else if ripe.fullest {
             // The fullest block with room first ([`fullest`]); of two as
             // full, the first.
-            let fits = |b: &&Block<B>| ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a);
+            let fits = |b: &&Block<B>| {
+                !b.drain && ripe.is(b) && b.room >= len && !b.no_fit.is_some_and(|(l, a)| len >= l && align >= a)
+            };
             let mut order: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| b.as_ref().filter(fits).map(|b| (b.room, i))).collect();
             order.sort_unstable();
@@ -456,25 +558,38 @@ impl<B: Clone> Pool<B> {
                 block.no_fit = Some(smaller(block.no_fit, len, align));
             }
         } else {
-            for (i, block) in self.blocks.iter_mut().enumerate() {
-                if let Some(block) = block
-                    && ripe.is(block)
-                    && let Some(start) = block.free.take(len, align)
-                {
-                    found = Some((i, start));
-                    break;
+            // Blocks in use first, the empty ones after: one cut from an empty
+            // block kept ahead has another made ahead in its place, and those
+            // grew the blocks by a gigabyte while the card had no room
+            // (`fits_free`).
+            'look: for empty in [false, true] {
+                for (i, block) in self.blocks.iter_mut().enumerate() {
+                    if let Some(block) = block
+                        && !block.drain
+                        && ripe.is(block)
+                        && block.free.whole(size) == empty
+                        && let Some(start) = block.free.take(len, align)
+                    {
+                        found = Some((i, start));
+                        break 'look;
+                    }
                 }
             }
         }
         if found.is_none() && !known && ripe.ahead > 0 {
             // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            let mut unripe: Vec<(u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| Some((b.as_ref().filter(|b| !b.drain)?.made, i)))
+                .collect();
             unripe.sort_unstable();
             found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
+        let only_free = only_free();
         let (i, start) = match found {
             Some(found) => found,
             None => {
@@ -483,9 +598,10 @@ impl<B: Clone> Pool<B> {
                     // blocks ahead, and with them the oldest were asked.)
                     self.no_fit = Some(smaller(self.no_fit, len, align));
                 }
-                // No block without room on the card for a texture that can
-                // wait ([`gate`]).
-                if ripe.grow == Grow::No {
+                // No block while only free pieces are taken (`only_free_pieces`),
+                // nor without room on the card for a texture that can wait
+                // ([`gate`]).
+                if only_free || ripe.grow == Grow::No {
                     return None;
                 }
                 let memory = self.grow(now, &mut make)?;
@@ -494,7 +610,7 @@ impl<B: Clone> Pool<B> {
             }
         };
         if let Some(block) = self.blocks[i].as_mut() {
-            block.room -= len;
+            block.room = block.room.saturating_sub(len);
         }
         if ripe.ahead > 0 {
             if !ripe.is(self.blocks[i].as_ref()?) {
@@ -503,9 +619,10 @@ impl<B: Clone> Pool<B> {
                     tracing::info!("textures cut from blocks made while lists ran that still run: {n}");
                 }
             }
-            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
+            let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(size)).count();
             // (None ahead without room on the card: [`gate`].)
-            if empty < ripe.ahead
+            if !only_free
+                && empty < ripe.ahead * self.scale()
                 && ripe.grow == Grow::Yes
                 && let Some(memory) = self.grow(now, &mut make)
             {
@@ -537,14 +654,24 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] =
-            Some(Block { memory, free: Ranges::new(BLOCK), room: BLOCK, no_fit: None, used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(self.size()),
+            room: self.size(),
+            no_fit: None,
+            used_to: 0,
+            made,
+            since: crate::host::now_ms(),
+            drain: false,
+            drain_at: 0,
+            drain_not_before: 0,
+        });
         self.no_fit = None;
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + REST, Resting::now(now), piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -555,25 +682,35 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
+        let finished = crate::host::submissions().1;
+        let size = self.size();
+        while let Some(&(ready, resting, piece)) = self.resting.front()
+            && (ready <= now || resting.over(now, finished))
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
-                block.room += piece.len;
+                block.room = (block.room + piece.len).min(size);
                 block.no_fit = None;
-                any |= block.free.whole(BLOCK);
+                any |= block.free.whole(size);
             }
             self.no_fit = None;
         }
+        // A block that was being emptied and is empty goes at once.
+        for block in &mut self.blocks {
+            if block.as_ref().is_some_and(|b| b.drain && b.free.whole(size)) {
+                *block = None;
+                self.given += 1;
+                DRAINED[0].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // (Without a piece given back too, once there is less room.)
-        let most = limit.min(self.most);
+        let most = limit.min(self.most) * self.scale();
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                if block.as_ref().is_some_and(|b| b.free.whole(size)) {
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -587,7 +724,88 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Picks blocks to empty, the ones with the least in them first, and
+    /// says which are being emptied (their places): nothing new is cut from
+    /// them ([`Block::drain`]), who calls makes the textures in them again
+    /// elsewhere, and each goes back to the card when its last piece has come
+    /// back ([`Pool::reclaim`]).
+    ///
+    /// - What is being emptied takes nothing meanwhile, so its whole size is
+    ///   off the pool: at most `most` bytes of blocks at a time, and only
+    ///   while twice what is in them is free in the blocks that stay.
+    /// - Nothing new while less than `least` bytes are free in the blocks in
+    ///   use: there is little to gain.
+    /// - The blocks of `pinned` hold something that does not move: never
+    ///   chosen, and no longer emptied if they were.
+    /// - One that is not empty [`DRAIN_GIVE_UP_MS`] after it began takes
+    ///   textures again and is left alone for [`DRAIN_LEFT_ALONE_MS`].
+    fn drain(&mut self, now: u64, most: u64, least: u64, pinned: &std::collections::HashSet<usize>) -> Vec<usize> {
+        let size = self.size();
+        // (`VICTORY_POOL_GATE`) What was known to fit no block was known of the
+        // blocks not being emptied; that changes here.
+        self.no_fit = None;
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            let Some(block) = block else { continue };
+            if block.drain && pinned.contains(&i) {
+                block.drain = false;
+            }
+            if block.drain && now.saturating_sub(block.drain_at) > DRAIN_GIVE_UP_MS {
+                block.drain = false;
+                block.drain_not_before = now + DRAIN_LEFT_ALONE_MS;
+                DRAINED[1].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // (place, bytes in it, being emptied, may be chosen) of the blocks in use.
+        let mut used: Vec<(usize, u64, bool, bool)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                b.as_ref()
+                    .filter(|b| !b.free.whole(size))
+                    .map(|b| (i, size - b.free.bytes(), b.drain, now >= b.drain_not_before && !pinned.contains(&i)))
+            })
+            .collect();
+        let free: u64 = used.iter().map(|b| size - b.1).sum();
+        let mut out: Vec<usize> = used.iter().filter(|b| b.2).map(|b| b.0).collect();
+        if free < least {
+            return out;
+        }
+        let mut taken = out.len() as u64 * size;
+        let mut moving: u64 = used.iter().filter(|b| b.2).map(|b| b.1).sum();
+        let mut room: u64 = used.iter().filter(|b| !b.2).map(|b| size - b.1).sum::<u64>() / 2;
+        // The emptiest first; of two alike the one made last (the highest place).
+        used.sort_unstable_by_key(|b| (b.1, std::cmp::Reverse(b.0)));
+        for &(i, bytes, drain, may) in &used {
+            if drain || !may {
+                continue;
+            }
+            // Its own free bytes are no room for what leaves it.
+            let left = room.saturating_sub((size - bytes) / 2);
+            if taken + size > most || moving + bytes > left {
+                break;
+            }
+            taken += size;
+            moving += bytes;
+            room = left;
+            if let Some(block) = self.blocks[i].as_mut() {
+                block.drain = true;
+                block.drain_at = now;
+                out.push(i);
+            }
+        }
+        out
+    }
 }
+
+/// See [`Pool::drain`].
+const DRAIN_GIVE_UP_MS: u64 = 15_000;
+const DRAIN_LEFT_ALONE_MS: u64 = 120_000;
+
+/// Texture blocks emptied and given back to the card ([`drain_blocks`]), and
+/// blocks it gave up emptying, since the start.
+pub(crate) static DRAINED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// A mapped upload buffer's memory.
 #[derive(Clone)]
@@ -608,13 +826,103 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    { let pool = lock(&TEXTURES); pool.blocks() as u64 * pool.size() }.saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    /// While set ([`only_free_pieces`]), textures on this thread are cut only
+    /// from the free ranges of blocks there are: no block is made, and a
+    /// texture that finds none is not made at all (`resource.rs` makes no
+    /// texture of its own in its place).
+    static ONLY_FREE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Textures made on this thread until the guard is dropped take no more of the
+/// card: see [`ONLY_FREE`]. For the texture pass's free-pieces path, on a card
+/// over its budget.
+pub(crate) fn only_free_pieces() -> OnlyFree {
+    OnlyFree(ONLY_FREE.with(|f| f.replace(true)))
+}
+
+/// Whether [`only_free_pieces`] holds on this thread.
+pub(crate) fn only_free() -> bool {
+    ONLY_FREE.with(std::cell::Cell::get)
+}
+
+/// See [`only_free_pieces`]; what was set before.
+pub(crate) struct OnlyFree(bool);
+
+impl Drop for OnlyFree {
+    fn drop(&mut self) {
+        ONLY_FREE.with(|f| f.set(self.0));
+    }
+}
+
+/// Whether a texture of `len` bytes (at 64 KiB) fits in a free range of a
+/// block in use now (not one of the empty ones kept ahead): made there, it takes none of the card's memory that
+/// is not ours already.
+pub(crate) fn fits_free(len: u64) -> bool {
+    const ALIGN: u64 = 64 << 10;
+    let mut pool = lock(&TEXTURES);
+    pool.rested(now());
+    let size = pool.size();
+    pool.blocks.iter().flatten().filter(|b| !b.drain && !b.free.whole(size)).any(|b| {
+        b.free.0.iter().any(|(&start, &size)| start.next_multiple_of(ALIGN) + len <= start + size)
+    })
+}
+
+/// [`Pool::drain`] of the texture blocks.
+///
+/// A block goes back to the card only when it is empty, and the textures a
+/// world keeps lie thinly over all of them once the ones it loaded with were
+/// let go: 1.0 to 1.4 GB of 2.7 to 3.3 GB of blocks stood free inside them on
+/// an 8 GB card that was full (runs pd2, pd3).
+pub(crate) fn drain_blocks(most: u64, least: u64, pinned: &std::collections::HashSet<usize>) -> Vec<usize> {
+    let mut pool = lock(&TEXTURES);
+    let now = now();
+    pool.rested(now);
+    pool.drain(now, most, least, pinned)
+}
+
+/// No texture block is being emptied any more: they take textures again.
+pub(crate) fn drain_stop() {
+    let mut pool = lock(&TEXTURES);
+    for block in pool.blocks.iter_mut().flatten() {
+        block.drain = false;
+        block.no_fit = None;
+    }
+    // (`VICTORY_POOL_GATE`) Blocks that were left out are looked in again.
+    pool.no_fit = None;
+}
+
+/// The place in the pool of the block `texture` lies in; `None`: in none.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    let mut size = size_of::<*mut c_void>() as u32;
+    let mut object: *mut c_void = std::ptr::null_mut();
+    // SAFETY: an interface pointer is read (with a reference of its own,
+    // given back below); the object is a `Reclaim` of ours, alive while the
+    // texture is.
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut object).cast())).ok()?;
+        if object.is_null() {
+            return None;
+        }
+        let block = (*object.cast::<Reclaim>()).piece.block;
+        release(object);
+        Some(block)
+    }
+}
+
+/// Bytes of the card's memory in texture blocks.
+pub(crate) fn texture_block_bytes() -> u64 {
+    let pool = lock(&TEXTURES);
+    pool.blocks() as u64 * pool.size()
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    [{ let pool = lock(&TEXTURES); pool.blocks() as u64 * (pool.size() >> 20) }, lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -727,9 +1035,22 @@ fn made_now(texture: &ID3D12Resource) {
     recent.push_back((texture.as_raw() as usize, now));
 }
 
+/// The private data a texture in a block carries: what gives its piece back.
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` lies in a block (made by [`texture`]), so it may lie
+/// where another texture did. One of its own (larger than the pool takes,
+/// or refused by it) is a committed resource, and an aliasing barrier on
+/// one of those is invalid: the list does not close (`E_INVALIDARG` at
+/// start with 16 MiB blocks, where textures over 8 MiB are their own).
+pub(crate) fn in_block(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a size query (no data written) of a live resource.
+    unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -760,17 +1081,20 @@ pub(crate) unsafe fn texture(
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    d.Alignment = if small_alignment_might_fit(&d) {
+        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+    } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
     if info.SizeInBytes == u64::MAX {
         return None;
     }
-    // Whether a block may be made for it if it fits none ([`gate`]).
+    // Whether a block may be made for it if it fits none ([`gate`]); asked
+    // before the pool is locked (the card's room is weighed with it).
     WAITED.set(false);
     let mut ripe = Ripe::now();
     ripe.grow = match (may_grow(), CAN_WAIT.get()) {
@@ -778,9 +1102,14 @@ pub(crate) unsafe fn texture(
         (false, false) => Grow::Must,
         (false, true) => Grow::No,
     };
-    let taken = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
+    let mut pool = lock(&TEXTURES);
+    if pool.block == 0 {
+        pool.block = texture_block();
+    }
+    let block = pool.block;
+    let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
+            SizeInBytes: block,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
@@ -811,10 +1140,11 @@ pub(crate) unsafe fn texture(
         }
         heap
     });
+    drop(pool);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let Some((piece, heap, again)) = taken else {
         // Not made for want of a place (and not for its size): it waits.
-        if ripe.grow == Grow::No && ripe.pooled(info.SizeInBytes) {
+        if ripe.grow == Grow::No && ripe.pooled(info.SizeInBytes, block) {
             BLOCKS[NOT_MADE].fetch_add(1, Ordering::Relaxed);
             WAITED.set(true);
         }
@@ -832,7 +1162,7 @@ pub(crate) unsafe fn texture(
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
-                crate::book::block(&heap, &made, piece.start, BLOCK);
+                crate::book::block(&heap, &made, piece.start, block);
                 crate::book::note(made.as_raw() as usize, || {
                     let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
@@ -856,9 +1186,88 @@ pub(crate) unsafe fn texture(
     }
 }
 
+/// Rule out only descriptions that cannot use 4 KiB alignment. For the
+/// remaining cases the driver still decides, including its tile rounding.
+fn small_alignment_might_fit(d: &D3D12_RESOURCE_DESC) -> bool {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || d.SampleDesc.Count != 1
+        || d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    { return false; }
+    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else { return true; };
+    // One slice is a lower bound even for arrays and volumes. Do not
+    // reject a small slice just because the complete array is large.
+    d.Width.div_ceil(block).checked_mul(u64::from(d.Height).div_ceil(block))
+        .and_then(|blocks| blocks.checked_mul(bytes))
+        .is_some_and(|minimum| minimum <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_alignment_does_not_rule_out_large_arrays_of_small_slices() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64,
+            DepthOrArraySize: 128, MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28),
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(small_alignment_might_fit(&d), "the driver must still check array layout rounding");
+        d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0);
+        assert!(small_alignment_might_fit(&d), "unknown formats retain their old driver query");
+        d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+        d.Width = u64::MAX;
+        assert!(!small_alignment_might_fit(&d));
+        d.Width = 64;
+        d.SampleDesc.Count = 4;
+        assert!(!small_alignment_might_fit(&d), "4 KiB alignment is never an MSAA alignment");
+    }
+
+    #[test]
+    fn small_alignment_keeps_the_drivers_footprints_and_reduces_queries() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else { return };
+        let descriptions: Vec<_> = [(1024,512,99), (1024,512,71), (1920,1080,28),
+                                    (512,512,10), (128,128,28), (160,90,42), (1024,1,42)]
+            .into_iter().map(|(width,height,format)| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: width, Height: height,
+                DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT(format),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            }).collect();
+        let query = |original: &D3D12_RESOURCE_DESC, legacy: bool| {
+            let mut d = *original;
+            d.Alignment = if legacy || small_alignment_might_fit(&d) { 4096 } else { 0 };
+            // SAFETY: valid descriptions; this queries sizes without allocating the textures.
+            let mut info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+            let mut calls = 1;
+            if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
+                d.Alignment = 0;
+                info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+                calls += 1;
+            }
+            assert_ne!(info.SizeInBytes, u64::MAX);
+            (info.SizeInBytes, info.Alignment, calls)
+        };
+        let mut saved = 0;
+        for d in &descriptions {
+            let before = query(d, true); let after = query(d, false);
+            assert_eq!((before.0,before.1), (after.0,after.1));
+            saved += before.2 - after.2;
+        }
+        assert!(saved >= 4, "the large captured formats should avoid their failed probes");
+        let mut timing = Vec::new();
+        for legacy in [true,false,true] {
+            let started = std::time::Instant::now(); let mut calls = 0;
+            for _ in 0..300 { for d in &descriptions { calls += query(d,legacy).2; } }
+            timing.push((legacy,calls,started.elapsed().as_micros()));
+        }
+        eprintln!("allocation queries (legacy, calls, microseconds), same 2100 descriptions each: {timing:?}");
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
@@ -874,12 +1283,98 @@ mod tests {
         assert!(r.whole(1024));
     }
 
+    /// The emptiest block is chosen (the one made last of two alike), never a
+    /// pinned one, and only while there is room for what leaves it; nothing
+    /// is cut from one being emptied; it goes when its last piece is back,
+    /// and one that does not empty in time takes pieces again.
+    #[test]
+    fn the_emptiest_blocks_are_emptied_and_given_back() {
+        /// Four blocks: block 0 full, blocks 1 to 3 a quarter each. The
+        /// pieces kept, by block.
+        fn pool() -> (Pool<u32>, Vec<Vec<Piece>>) {
+            let mut pool: Pool<u32> = Pool::new(1);
+            let quarter = pool.size() / 4;
+            let mut made = 0;
+            let mut pieces: Vec<Vec<Piece>> = (0..4).map(|_| Vec::new()).collect();
+            for _ in 0..16 {
+                let piece = pool
+                    .take(quarter, 1, 0, || {
+                        made += 1;
+                        Some(made)
+                    })
+                    .unwrap()
+                    .0;
+                pieces[piece.block].push(piece);
+            }
+            assert_eq!(pool.blocks(), 4);
+            for block in 1..4 {
+                for extra in pieces[block].split_off(1) {
+                    // Given back and rested at once.
+                    pool.blocks[extra.block].as_mut().unwrap().free.give(extra.start, extra.len);
+                }
+            }
+            (pool, pieces)
+        }
+        let none = std::collections::HashSet::new();
+        let (mut p, mut pieces) = pool();
+        let size = p.size();
+        // Less free than `least`: nothing.
+        assert!(p.drain(1000, size, 16 * size, &none).is_empty());
+        // The emptiest, and of those alike the one made last.
+        assert_eq!(p.drain(1000, size, 0, &none), [3]);
+        // No second one, whatever `most`: a quarter block more would leave
+        // less free in the others than twice what is being moved.
+        assert_eq!(p.drain(1000, 4 * size, 0, &none), [3]);
+        // Nothing is cut from it: a new piece goes to block 1.
+        let (piece, ..) = p.take(size / 4, 1, 1000, || None).unwrap();
+        assert_eq!(piece.block, 1);
+        // Its last piece comes back: the block goes.
+        p.give(pieces[3].pop().unwrap(), 1000);
+        p.reclaim(1000 + REST + 1, 8, true);
+        assert!(p.blocks[3].is_none());
+
+        // A pinned block is not chosen.
+        let (mut p, _) = pool();
+        assert_eq!(p.drain(1000, size, 0, &std::collections::HashSet::from([3])), [2]);
+        // It does not empty in time: it takes pieces again, and is left alone
+        // for a while (block 3 is chosen in its place, no longer pinned).
+        let late = 1000 + DRAIN_GIVE_UP_MS + 1;
+        assert_eq!(p.drain(late, size, 0, &none), [3]);
+        assert!(!p.blocks[2].as_ref().unwrap().drain);
+        // A block being emptied that turns out pinned is let be at once.
+        assert_eq!(p.drain(late + 1, size, 0, &std::collections::HashSet::from([3])), [1]);
+        assert!(!p.blocks[3].as_ref().unwrap().drain);
+    }
+
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GB: u64 = 1 << 30;
+        assert_eq!(spares(Some([100 * GB, 84 * GB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100 * GB, 85 * GB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100 * GB, 10 * GB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+        // A small card keeps a tenth of its budget empty, not 4 GiB.
+        assert_eq!(spares(Some([5 * GB + GB / 2, GB, 0, 0]), true), 8);
+        assert_eq!(spares(Some([GB, 0, 0, 0]), true), SPARE);
+    }
+
+    #[test]
+    fn smaller_blocks_keep_as_many_bytes_empty() {
+        for mb in [64u64, 32, 16, 4] {
+            let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+            pool.block = mb << 20;
+            for i in 0..1100 {
+                pool.add(i, 0);
+            }
+            pool.reclaim(0, SPARE_KEPT, true);
+            assert_eq!(pool.blocks() as u64 * pool.size(), SPARE_KEPT as u64 * BLOCK);
+            pool.reclaim(0, SPARE, true);
+            assert_eq!(pool.blocks() as u64 * pool.size(), SPARE as u64 * BLOCK);
+        }
+        // And the texture pool's own size, whatever `VICTORY_TEXTURE_BLOCK_MB` says.
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        pool.block = texture_block();
+        assert_eq!(pool.scale() as u64 * texture_block(), BLOCK);
     }
 
     #[test]
@@ -1031,9 +1526,9 @@ mod tests {
         assert_eq!((again.block, again.start), (first.block, first.start));
         assert_eq!((pool.blocks(), made.get()), (3, 3));
         // Too big for a block is not a wait.
-        assert!(!ripe(Grow::No).pooled(BLOCK + 1));
-        assert!(ripe(Grow::No).pooled(BLOCK));
-        assert!(!Ripe::ALL.pooled(BLOCK));
+        assert!(!ripe(Grow::No).pooled(BLOCK + 1, BLOCK));
+        assert!(ripe(Grow::No).pooled(BLOCK, BLOCK));
+        assert!(!Ripe::ALL.pooled(BLOCK, BLOCK));
     }
 
     /// A piece is cut from the fullest block that has room for it, so the

@@ -1,8 +1,6 @@
-//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! `gameinput.dll`: XInput pads, DualSense HID gamepads and the keyboard.
+//! By default they feed one gamepad. The keyboard is also a separate device.
+//! A poll thread turns host state into readings and runs device callbacks.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +18,9 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+
+#[cfg(windows)]
+mod dualsense;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -52,7 +53,9 @@ const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
-const PADS: usize = 4;
+const XINPUT_PADS: usize = 4;
+const DUALSENSE_PADS: usize = 4;
+const PADS: usize = XINPUT_PADS + DUALSENSE_PADS;
 const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
@@ -107,6 +110,8 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// Host input, or a fake in tests.
 trait Source: Send {
+    /// Sample buffered devices on the input poll, independent of rumble requests.
+    fn refresh(&mut self) {}
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
@@ -221,7 +226,14 @@ impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
         id[..7].copy_from_slice(b"victory");
-        id[31] = index as u8 + 1;
+        // Keep the IDs already saved for XInput (1-4), the stand-in (5)
+        // and the keyboard (6). Native DualSense pads start at 7.
+        id[31] = match index {
+            FALLBACK => 5,
+            KEYBOARD => 6,
+            i if i < XINPUT_PADS => (i + 1) as u8,
+            _ => (index + 3) as u8,
+        };
         let info = DeviceInfo {
             size: size_of::<DeviceInfo>() as u32,
             id,
@@ -432,6 +444,7 @@ impl Hub {
     fn poll(&self) {
         let (pads, keys) = {
             let mut source = lock(&self.source);
+            source.refresh();
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys())
         };
@@ -1114,14 +1127,14 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// Host input: XInput pads, the keyboard while our process has focus.
+/// Host gamepads and the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -1176,11 +1189,20 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
-        empty_until: [Option<Instant>; PADS],
+        empty_until: [Option<Instant>; XINPUT_PADS],
+        dualsense: dualsense::Controllers,
+        keyboard: keyboard::Keyboard,
     }
 
     impl Source for Host {
+        fn refresh(&mut self) {
+            self.dualsense.poll();
+        }
+
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if slot >= XINPUT_PADS {
+                return self.dualsense.state(slot - XINPUT_PADS);
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
@@ -1213,16 +1235,13 @@ mod host {
             // pad; screenshot keys and the like do not reach the title).
             static NO_KEYBOARD: LazyLock<bool> =
                 LazyLock::new(|| std::env::var("VICTORY_NO_KEYBOARD").is_ok_and(|v| v == "1"));
-            if focused() && !*NO_KEYBOARD {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
-            }
+            let held: Vec<u8> = self
+                .keyboard
+                .held(focused() && !*NO_KEYBOARD)
+                .into_iter()
+                .filter(|vk| !down.contains(vk))
+                .collect();
+            down.extend(held);
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
@@ -1236,6 +1255,10 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if slot >= XINPUT_PADS {
+                self.dualsense.rumble(slot - XINPUT_PADS, low, high);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
@@ -1250,6 +1273,11 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    ///
+    /// `VICTORY_KEYS_UNTIL=<file>`: no scripted key is pressed once that file
+    /// is there (a script that presses Enter until the world draws makes it
+    /// then, and the run needs nobody at the keyboard). Looked for only
+    /// while a key of the script is due.
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
@@ -1278,12 +1306,267 @@ mod host {
             });
             (Instant::now(), keys.collect())
         });
+        static UNTIL: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_UNTIL").filter(|v| !v.is_empty()).map(Into::into));
+        static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering::Relaxed;
         let (start, keys) = &*SCRIPT;
+        if keys.is_empty() || OVER.load(Relaxed) {
+            return Vec::new();
+        }
         let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect()
+        let down: Vec<u8> =
+            keys.iter().filter(|&&(from, to, _)| (from..to).contains(&now)).map(|&(_, _, vk)| vk).collect();
+        if !down.is_empty() && UNTIL.as_ref().is_some_and(|file| file.exists()) {
+            OVER.store(true, Relaxed);
+            tracing::info!("VICTORY_KEYS: the file of VICTORY_KEYS_UNTIL is there, no more scripted keys");
+            return Vec::new();
+        }
+        down
+    }
+
+    /// The keyboard's keys held, from the keyboard's raw input
+    /// (`VICTORY_RAW_KEYS=0`: every key asked at every poll, as before).
+    ///
+    /// Asking Windows about each of 240 keys every 8 ms was 30,000 calls a
+    /// second, 0.4 of a core in a drive (wpr profile), on a CPU whose
+    /// cores the title's threads, the pipelines and the streaming fill.
+    /// Raw input tells of each press and release; at each poll only the
+    /// keys held are asked about (a release raw input missed does not
+    /// stick), and every [`FULL_EVERY`](keyboard) polls, and when focus
+    /// comes back, all of them. A key held that raw input never told of,
+    /// three such times in a row: raw input is off for the rest of the run.
+    mod keyboard {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::Input::{
+            GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT, RIDEV_INPUTSINK,
+            RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, RI_KEY_BREAK, RI_KEY_E0,
+            WM_INPUT,
+        };
+
+        /// Polls between askings about every key.
+        const FULL_EVERY: u32 = 32;
+
+        /// A key the title is told of: left/right modifier keys only, as
+        /// devices report them; no mouse buttons (below 0x08).
+        pub(super) fn counted(vk: u8) -> bool {
+            (0x08..=0xFE).contains(&vk) && !(0x10..=0x12).contains(&vk)
+        }
+
+        fn down(vk: u8) -> bool {
+            // SAFETY: a plain query.
+            unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+        }
+
+        /// Every key the title is told of that is down, asked one by one.
+        fn all_down() -> Vec<u8> {
+            (0..=0xFF_u8).filter(|&vk| counted(vk) && down(vk)).collect()
+        }
+
+        /// The key of a raw keyboard report: shift, control and alt by side.
+        pub(super) fn sided(vkey: u16, make: u16, flags: u32) -> Option<u8> {
+            let e0 = flags & RI_KEY_E0 != 0;
+            let vk = match vkey {
+                0x10 if make == 0x36 => 0xA1,
+                0x10 => 0xA0,
+                0x11 if e0 => 0xA3,
+                0x11 => 0xA2,
+                0x12 if e0 => 0xA5,
+                0x12 => 0xA4,
+                other => u8::try_from(other).ok()?,
+            };
+            counted(vk).then_some(vk)
+        }
+
+        /// A message-only window of the polling thread's, given the
+        /// keyboard's raw input even while another window has focus.
+        struct Raw {
+            window: usize,
+            thread: std::thread::ThreadId,
+        }
+
+        impl Raw {
+            fn new() -> Option<Raw> {
+                let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                // SAFETY: a system class; a message-only window with no
+                // procedure of ours.
+                let window: HWND = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                if window.is_null() {
+                    return None;
+                }
+                let device = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: window };
+                // SAFETY: one device description.
+                if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+                    return None;
+                }
+                Some(Raw { window: window as usize, thread: std::thread::current().id() })
+            }
+
+            /// Takes the reports that came, into `held`.
+            fn drain(&self, held: &mut [bool; 256]) {
+                // SAFETY: zeroed is a valid MSG.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: our window, on its thread.
+                while unsafe { PeekMessageW(&mut msg, self.window as HWND, WM_INPUT, WM_INPUT, PM_REMOVE) } != 0 {
+                    let mut input = RAWINPUT::default();
+                    let mut size = size_of::<RAWINPUT>() as u32;
+                    // SAFETY: the report the message names, into room for one.
+                    let got = unsafe {
+                        GetRawInputData(
+                            msg.lParam as HRAWINPUT,
+                            RID_INPUT,
+                            (&raw mut input).cast(),
+                            &mut size,
+                            size_of::<RAWINPUTHEADER>() as u32,
+                        )
+                    };
+                    if got != u32::MAX && input.header.dwType == RIM_TYPEKEYBOARD {
+                        // SAFETY: a keyboard report.
+                        let k = unsafe { input.data.keyboard };
+                        let flags = u32::from(k.Flags);
+                        if let Some(vk) = sided(k.VKey, k.MakeCode, flags) {
+                            held[usize::from(vk)] = flags & RI_KEY_BREAK == 0;
+                        }
+                    }
+                    // The system's cleanup of the report.
+                    // SAFETY: the message just taken.
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            }
+        }
+
+        pub(in super::super) struct Keyboard {
+            raw: Option<Raw>,
+            tried: bool,
+            held: [bool; 256],
+            was_focused: bool,
+            polls: u32,
+            /// Full askings in a row that found a key raw input missed.
+            missed: u32,
+        }
+
+        impl Default for Keyboard {
+            fn default() -> Keyboard {
+                Keyboard { raw: None, tried: false, held: [false; 256], was_focused: false, polls: 0, missed: 0 }
+            }
+        }
+
+        fn raw_on() -> bool {
+            std::env::var_os("VICTORY_RAW_KEYS").is_none_or(|v| v != "0")
+        }
+
+        /// Raw input reaches the window: a press and release of F24 sent.
+        #[test]
+        #[ignore = "sends a key press (F24) to the desktop"]
+        fn raw_input_tells_of_a_key_sent() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+            };
+            let raw = Raw::new().expect("a raw input window");
+            let key = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: 0x87, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+            };
+            let mut held = [false; 256];
+            // SAFETY: one input description.
+            unsafe { SendInput(1, &key(0), size_of::<INPUT>() as i32) };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            raw.drain(&mut held);
+            assert!(held[0x87], "the press was told");
+            // SAFETY: as above.
+            unsafe { SendInput(1, &key(KEYEVENTF_KEYUP), size_of::<INPUT>() as i32) };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            raw.drain(&mut held);
+            assert!(!held[0x87], "the release was told");
+        }
+
+        impl Keyboard {
+            /// The keys held; none without focus.
+            pub(in super::super) fn held(&mut self, focused: bool) -> Vec<u8> {
+                // Made on the thread that polls: the first poll is the
+                // starter's, the rest the polling thread's.
+                let here = std::thread::current().id();
+                if raw_on() && (!self.tried || self.raw.as_ref().is_some_and(|r| r.thread != here)) {
+                    self.tried = true;
+                    self.raw = Raw::new();
+                    self.was_focused = false;
+                    if self.raw.is_none() {
+                        tracing::info!("keyboard: no raw input, every key asked at every poll");
+                    }
+                }
+                let Some(raw) = &self.raw else {
+                    return if focused { all_down() } else { Vec::new() };
+                };
+                raw.drain(&mut self.held);
+                if !focused {
+                    self.was_focused = false;
+                    return Vec::new();
+                }
+                self.polls = self.polls.wrapping_add(1);
+                if !self.was_focused || self.polls.is_multiple_of(FULL_EVERY) {
+                    let all = all_down();
+                    if self.was_focused && all.iter().any(|&vk| !self.held[usize::from(vk)]) {
+                        self.missed += 1;
+                        if self.missed >= 3 {
+                            tracing::warn!("keyboard: raw input missed keys; every key asked at every poll from now on");
+                            self.raw = None;
+                        }
+                    } else {
+                        self.missed = 0;
+                    }
+                    self.held = [false; 256];
+                    for &vk in &all {
+                        self.held[usize::from(vk)] = true;
+                    }
+                    self.was_focused = true;
+                    return all;
+                }
+                // Asked about: a release raw input missed does not stick.
+                (0..=0xFF_u8)
+                    .filter(|&vk| {
+                        let i = usize::from(vk);
+                        if self.held[i] && !down(vk) {
+                            self.held[i] = false;
+                        }
+                        self.held[i] && counted(vk)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    #[test]
+    fn raw_keys_name_shift_control_and_alt_by_side() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::RI_KEY_E0;
+        assert_eq!(keyboard::sided(0x10, 0x2A, 0), Some(0xA0));
+        assert_eq!(keyboard::sided(0x10, 0x36, 0), Some(0xA1));
+        assert_eq!(keyboard::sided(0x11, 0x1D, 0), Some(0xA2));
+        assert_eq!(keyboard::sided(0x11, 0x1D, RI_KEY_E0), Some(0xA3));
+        assert_eq!(keyboard::sided(0x12, 0x38, 0), Some(0xA4));
+        assert_eq!(keyboard::sided(0x12, 0x38, RI_KEY_E0), Some(0xA5));
+        assert_eq!(keyboard::sided(0x41, 0x1E, 0), Some(0x41));
+        // A report's fake key, and mouse buttons: not keys.
+        assert_eq!(keyboard::sided(0xFF, 0, 0), None);
+        assert_eq!(keyboard::sided(0x01, 0, 0), None);
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1540,6 +1823,39 @@ mod tests {
         release(rest);
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Sony DualSense connected over USB or Bluetooth"]
+    fn connected_dualsense_delivers_a_gameinput_reading() {
+        let hub = Hub::new(host(), false);
+        let start = Instant::now();
+        let slot = loop {
+            hub.poll();
+            if let Some(slot) = (XINPUT_PADS..PADS).find(|&slot| hub.state().slots[slot].connected)
+            {
+                break slot;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "no report from a connected DualSense"
+            );
+            std::thread::sleep(POLL);
+        };
+        // Keep the same device through another HID enumeration.
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            hub.poll();
+            let reading = current(hub, GAMEPAD_KIND, slot).expect("DualSense lost its reading");
+            let state = pad(reading);
+            release(reading);
+            if Instant::now() >= until {
+                println!("DualSense GameInput reading: {state:?}");
+                break;
+            }
+            std::thread::sleep(POLL);
+        }
+    }
+
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
         let (hub, host) = fake();
@@ -1592,14 +1908,26 @@ mod tests {
         // A pad is switched on, in any slot: its input arrives, beside the
         // keyboard's, and no device comes or goes.
         host.lock().unwrap().pads[2] = Some(PadState { buttons: A, left_y: -0.5, ..Default::default() });
+        host.lock().unwrap().pads[XINPUT_PADS] = Some(PadState {
+            buttons: MENU,
+            right_trigger: 0.75,
+            ..Default::default()
+        });
         hub.poll();
         let p = pad(hub);
-        assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
+        assert_eq!(
+            (p.buttons, p.left_x, p.left_y, p.right_trigger),
+            (A | MENU, 1.0, -0.5, 0.75)
+        );
         let device: *const Device = &hub.devices[FALLBACK];
         set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+        assert_eq!(
+            host.lock().unwrap().rumble,
+            [(2, u16::MAX, 0), (XINPUT_PADS, u16::MAX, 0)]
+        );
         // And off again.
         host.lock().unwrap().pads[2] = None;
+        host.lock().unwrap().pads[XINPUT_PADS] = None;
         host.lock().unwrap().keys.clear();
         hub.poll();
         assert_eq!(pad(hub), PadState::default());
@@ -1687,6 +2015,9 @@ mod tests {
     #[test]
     fn devices_are_found_by_id_and_rumble_reaches_the_host() {
         let (hub, host) = fake();
+        assert_eq!(hub.devices[FALLBACK].info.id[31], 5);
+        assert_eq!(hub.devices[KEYBOARD].info.id[31], 6);
+        assert_eq!(hub.devices[XINPUT_PADS].info.id[31], 7);
         host.lock().unwrap().pads[2] = Some(PadState::default());
         hub.poll();
         let device = &hub.devices[2] as *const Device;

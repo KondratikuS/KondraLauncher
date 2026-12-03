@@ -93,9 +93,9 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
     constrained().retain(|&(id, ..)| id != registration);
 }
 
-/// The window procedure a title window had before ours.
-/// `victory_gpu`'s `title_window` looks for this property by its name too,
-/// to know the title's window from the others of the process.
+/// The window procedure a title window had before ours. `victory_gpu`'s
+/// `title_window` looks for this property by its name too, to know the
+/// title's window from the others of the process.
 const TITLE_PROC: PCWSTR = w!("victory.wndproc");
 
 pub extern "system" fn CreateWindowExW(
@@ -288,6 +288,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         routines = suspend.len(),
         "{why}: suspending the title"
     );
+    victory_gpu::log_defrag_counters();
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
