@@ -415,6 +415,31 @@ pub(crate) fn graphics(
         .map(|(stage, bytes)| shader_of(stage, Cow::Owned(bytes)))
         .collect();
     refuse_failed(&shaders)?;
+    // Which programs and which state: a wrong picture put down to a pipeline
+    // made from pieces is found by these hashes in a capture's operations.
+    let targets: Vec<String> = (0..state.targets.NumRenderTargets as usize)
+        .map(|n| {
+            let b = &state.blend.RenderTarget[n];
+            format!(
+                "f{} blend {} {}/{}/{} mask {:#x}",
+                state.targets.RTFormats[n].0,
+                b.BlendEnable.as_bool(),
+                b.SrcBlend.0,
+                b.DestBlend.0,
+                b.BlendOp.0,
+                b.RenderTargetWriteMask
+            )
+        })
+        .collect();
+    tracing::info!(
+        shaders = %shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect::<Vec<_>>().join(", "),
+        ?targets,
+        depth = state.depth_format.0,
+        depth_test = state.depth.DepthEnable.as_bool(),
+        depth_write = state.depth.DepthWriteMask.0,
+        topology = state.topology.0,
+        "graphics pipeline made from pieces"
+    );
     Ok(hand_out(shaders, Some(Box::new(state)), iid, out))
 }
 
