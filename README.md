@@ -66,6 +66,7 @@ gh attestation verify .\cool_fox-windows-x64.zip -R DoubleGhosty/cool_fox
 - **Wine / Proton & DXIL Robustness:** Code-generated root signatures for `vkd3d-shader`, single-latch DXIL loop CFG normalization, and 256 MiB pipeline worker stack.
 - **Custom Resolution, Scaling & Framerate:**
   - `VICTORY_OUTPUT=1920x1080` (or `2560x1440`) and `VICTORY_RENDER_SCALE=0.667..1.0`.
+  - 21:9 monitors: `.\Play-VIctory-3440x1440.cmd` sets `VICTORY_OUTPUT=3440x1440` (untested: not one of the title's own 16:9 modes); `.\Play-VIctory-3440x1440.cmd safe` falls back to 2560x1440 with bars. `VICTORY_OUTPUT` takes any even size from 1280x720 to 3840x2160.
   - `VICTORY_FRAME_INTERVAL_MS=16.667` (60 FPS) or `8.333` (120 FPS) while keeping simulation timing at 1.00x.
 - **Defaults changed recently:**
   - Hair strands are drawn by default (`VICTORY_HAIR=0` leaves them out).

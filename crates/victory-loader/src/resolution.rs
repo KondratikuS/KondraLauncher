@@ -43,21 +43,26 @@ use crate::patched::Patched;
 /// Sizes the title has a display mode for (its own list, +0x615c0c0).
 pub const MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
-/// (said why).
+/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`], or another size no larger
+/// than 3840x2160 (the back buffers' pool is sized for that), such as
+/// 3440x1440 for a 21:9 monitor. The patch writes the size past the title's
+/// own mode match, so a size outside its list is untested: said so. `None`
+/// if unset or out of range (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").ok()?;
     let size = parse_output(&spec);
-    if size.is_none() {
-        eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160");
+    match size {
+        None => eprintln!("VIctory: VICTORY_OUTPUT={spec}: expected <width>x<height> from 1280x720 to 3840x2160, even numbers"),
+        Some(s) if !MODES.contains(&s) => eprintln!("VIctory: VICTORY_OUTPUT={spec}: not one of the title's own modes (1280x720, 1664x936, 1920x1080, 2560x1440, 3840x2160); untested"),
+        Some(_) => {}
     }
     size
 }
 
 pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
     let (w, h) = spec.trim().split_once(['x', 'X'])?;
-    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
-    MODES.contains(&size).then_some(size)
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    ((1280..=3840).contains(&w) && (720..=2160).contains(&h) && w % 2 == 0 && h % 2 == 0).then_some((w, h))
 }
 
 /// `VICTORY_RENDER_SCALE=<s>`, 0.5 to 1.0 (0.5: half the output's width and
@@ -334,7 +339,11 @@ mod tests {
     fn switches_parse() {
         assert_eq!(parse_output("1920x1080"), Some((1920, 1080)));
         assert_eq!(parse_output(" 2560X1440 "), Some((2560, 1440)));
-        assert_eq!(parse_output("1600x900"), None);
+        assert_eq!(parse_output("3440x1440"), Some((3440, 1440)));
+        assert_eq!(parse_output("5120x1440"), None, "wider than the back buffers' pool was sized for");
+        assert_eq!(parse_output("3840x2400"), None);
+        assert_eq!(parse_output("1024x768"), None);
+        assert_eq!(parse_output("1921x1080"), None);
         assert_eq!(parse_output("1080p"), None);
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
